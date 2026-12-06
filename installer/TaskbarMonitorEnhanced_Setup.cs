@@ -1340,18 +1340,26 @@ public sealed class TBMEDeferredDirectoryLeaseSet : IDisposable {
  static extern uint Final(SafeFileHandle file,StringBuilder path,uint size,uint flags);
  readonly Dictionary<string,SafeFileHandle> pins=new Dictionary<string,SafeFileHandle>(StringComparer.OrdinalIgnoreCase);
  public void Pin(string path){Pin(path,false);}
- public void Pin(string path,bool canDelete){
+ public void Pin(string path,bool canDelete){PinEntry(path,true,canDelete);}
+ public void PinFile(string path){PinEntry(path,false,true);}
+ void PinEntry(string path,bool directory,bool canDelete){
   if(String.IsNullOrWhiteSpace(path))throw new IOException(""R355_PIN_EMPTY_DIRECTORY"");
   string expected=Path.GetFullPath(path).TrimEnd('\\');
-  if(pins.ContainsKey(expected))return;
-  SafeFileHandle h=Create(expected,LIST|(canDelete?DELETE:0),SHARE_READ_WRITE,IntPtr.Zero,OPEN_EXISTING,BACKUP|OPEN_REPARSE,IntPtr.Zero);
+  SafeFileHandle existing;
+  if(pins.TryGetValue(expected,out existing)){
+   if(!directory)throw new IOException(""R355_PIN_DUPLICATE_FILE"");
+   Validate(existing,expected,true);return;
+  }
+  SafeFileHandle h=Create(expected,(directory?LIST:128u)|(canDelete?DELETE:0),SHARE_READ_WRITE,IntPtr.Zero,OPEN_EXISTING,BACKUP|OPEN_REPARSE,IntPtr.Zero);
   if(h.IsInvalid){int e=Marshal.GetLastWin32Error();h.Dispose();throw new IOException(""R355_PIN_CREATEFILE_WIN32_""+e);}
-  try{
+  try{Validate(h,expected,directory);pins.Add(expected,h);}catch{h.Dispose();throw;}
+ }
+ static void Validate(SafeFileHandle h,string expected,bool? directory){
    TAG t;
    if(!GetFileInformationByHandleEx(h,9,out t,(uint)Marshal.SizeOf(typeof(TAG))))
      throw new IOException(""R355_PIN_TAG_WIN32_""+Marshal.GetLastWin32Error());
-   if((t.Attributes&DIR)==0||(t.Attributes&REPARSE)!=0)
-     throw new IOException(""R355_PIN_NON_DIRECTORY_OR_REPARSE"");
+   if((t.Attributes&REPARSE)!=0||(directory.HasValue&&((t.Attributes&DIR)!=0)!=directory.Value))
+     throw new IOException(directory==false?""R355_PIN_NON_FILE_OR_REPARSE"":""R355_PIN_NON_DIRECTORY_OR_REPARSE"");
    StringBuilder b=new StringBuilder(4096);
    uint n=Final(h,b,(uint)b.Capacity,0);
    if(n==0||n>=b.Capacity)throw new IOException(""R355_PIN_FINAL_PATH_WIN32_""+Marshal.GetLastWin32Error());
@@ -1359,8 +1367,6 @@ public sealed class TBMEDeferredDirectoryLeaseSet : IDisposable {
    if(actual.StartsWith(@""\\?\"",StringComparison.Ordinal))actual=actual.Substring(4);
    if(!String.Equals(actual.TrimEnd('\\'),expected,StringComparison.OrdinalIgnoreCase))
      throw new IOException(""R355_PIN_REDIRECTED_DIRECTORY"");
-   pins.Add(expected,h);
-  }catch{h.Dispose();throw;}
  }
  public void Release(string path){
   string p=Path.GetFullPath(path).TrimEnd('\\');
@@ -1372,6 +1378,7 @@ public sealed class TBMEDeferredDirectoryLeaseSet : IDisposable {
    string p=Path.GetFullPath(path).TrimEnd('\\');
    SafeFileHandle h;
    if(!pins.TryGetValue(p,out h))throw new IOException(""R356_PIN_NOT_FOUND"");
+   Validate(h,p,null);
    DISP d=new DISP();d.DeleteFile=1;
    if(!SetFileInformationByHandle(h,4,ref d,(uint)Marshal.SizeOf(typeof(DISP))))
      throw new IOException(""R356_PIN_DELETE_WIN32_""+Marshal.GetLastWin32Error());
@@ -1429,19 +1436,13 @@ while($stack.Count -gt 0){
         if(($attrs -band [IO.FileAttributes]::Directory) -ne 0){
             $stack.Add($full)
         }else{
+            $lease.PinFile($full)
             $files.Add($full)
         }
     }
 }
-# Delete known files and then delete pinned empty directories by handle.
-foreach($file in $files){
-    $attrs=[IO.File]::GetAttributes($file)
-    if(($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-       ($attrs -band [IO.FileAttributes]::Directory) -ne 0){
-        throw 'TBME_CLEANUP_CHANGED_FILE'
-    }
-    [IO.File]::Delete($file)
-}
+# Delete exact pinned leaves and then pinned empty directories by handle.
+foreach($file in $files){$lease.DeletePinned($file)}
 foreach($dir in ($dirs|Sort-Object Length -Descending)){
     if(@([IO.Directory]::GetFileSystemEntries($dir)).Count -ne 0){
         throw 'TBME_CLEANUP_UNEXPECTED_MEMBER'
