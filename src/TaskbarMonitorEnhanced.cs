@@ -187,9 +187,16 @@ namespace TaskbarMonitorEnhanced
             detail="";
             try
             {
+                // The only allowed scheduled-task executable is the standard
+                // Windows system binary. This product is x64; a nonstandard
+                // Windows root fails closed rather than selecting from PATH.
+                const string exe=@"C:\Windows\System32\schtasks.exe";
                 string system=Environment.GetFolderPath(Environment.SpecialFolder.System);
-                string exe=Path.Combine(system,"schtasks.exe");
-                if(!File.Exists(exe)){detail="SYSTEM_SCHTASKS_NOT_FOUND";return -2;}
+                if(!String.Equals(Path.GetFullPath(system),@"C:\Windows\System32",
+                    StringComparison.OrdinalIgnoreCase))
+                {detail="SYSTEM_SCHTASKS_UNPINNED";return -2;}
+                if(!File.Exists(exe)||(File.GetAttributes(exe)&FileAttributes.ReparsePoint)!=0)
+                {detail="SYSTEM_SCHTASKS_NOT_FOUND_OR_UNTRUSTED";return -2;}
                 ProcessStartInfo psi=new ProcessStartInfo();
                 psi.FileName=exe;
                 psi.Arguments="/Run /TN \""+TaskName+"\"";
