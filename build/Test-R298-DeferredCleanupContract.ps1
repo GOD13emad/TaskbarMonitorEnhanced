@@ -53,6 +53,9 @@ $badCases=[Collections.ArrayList]::new();[void]$badCases.Add([object[]]@([string
  try{$null=$method.Invoke($null,$bad)}catch{if($_.Exception.Message -match 'Uninstall cleanup requires the exact owner root and parent identity'){$denied=$true}else{throw}}
  if(!$denied){throw 'R298_FACTORY_ACCEPTED_BAD_ARGUMENT'}
 }
+if($script.Contains('[IO.File]::Delete($file)') -or !$script.Contains('$lease.PinFile($full)') -or !$script.Contains('$lease.DeletePinned($file)')){
+ throw 'R298_UNPINNED_LEAF_DELETE'
+}
 # Compile the native handle code but never execute the real uninstall command.
 $match=[regex]::Match($script,"(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
 if(!$match.Success){throw 'R298_NATIVE_TYPE_SOURCE_MISSING'}
@@ -74,6 +77,35 @@ try{
  try{$lease.Pin($owned,$true);$lease.DeletePinned($owned)}finally{$lease.Dispose()}
  if(Test-Path $owned){throw 'R298_PINNED_EMPTY_DELETE_NOT_COMPLETED'}
  if((Get-FileHash $canary).Hash -cne $hash){throw 'R298_CANARY_CHANGED'}
+ # The exact leaf must remain bound from inventory through native disposition.
+ $leaf=Join-Path $fixture 'owned-leaf.txt'
+ $moved=Join-Path $fixture 'moved-leaf.txt'
+ [IO.File]::WriteAllText($leaf,'original-owned-leaf')
+ $lease=New-Object TBMEDeferredDirectoryLeaseSet
+ try{
+  $lease.PinFile($leaf)
+  $renamed=$false
+  try{[IO.File]::Move($leaf,$moved);$renamed=$true}catch [IO.IOException]{}catch [UnauthorizedAccessException]{}
+  if($renamed){
+   [IO.File]::WriteAllText($leaf,'replacement-must-survive')
+   $denied=$false
+   try{$lease.DeletePinned($leaf)}catch{$denied=$true}
+   if(!$denied -or [IO.File]::ReadAllText($leaf) -cne 'replacement-must-survive' -or
+      [IO.File]::ReadAllText($moved) -cne 'original-owned-leaf'){throw 'R298_LEAF_REPLACEMENT_NOT_CONFINED'}
+  }else{
+   # Share DELETE for this read: the pinned handle owns DELETE access.
+   $stream=[IO.File]::Open($leaf,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+   try{$reader=New-Object IO.StreamReader($stream);try{$contents=$reader.ReadToEnd()}finally{$reader.Dispose()}}finally{$stream.Dispose()}
+   if($contents -cne 'original-owned-leaf'){throw 'R298_PINNED_LEAF_CHANGED'}
+   $lease.DeletePinned($leaf)
+   if(Test-Path -LiteralPath $leaf){throw 'R298_PINNED_LEAF_DELETE_NOT_COMPLETED'}
+  }
+  if((Get-FileHash $canary).Hash -cne $hash){throw 'R298_CANARY_CHANGED'}
+ }finally{
+  $lease.Dispose()
+  foreach($p in @($leaf,$moved)){if([IO.File]::Exists($p)){[IO.File]::Delete($p)}}
+ }
+ 'R298_PINNED_LEAF_RENAME_AND_DELETE=PASS'
  $junc=Join-Path $fixture 'owned-junction'
  $junctionCreated=$false
  try{New-Item -ItemType Junction -Path $junc -Target $outside -ErrorAction Stop | Out-Null;$junctionCreated=$true}catch{}
