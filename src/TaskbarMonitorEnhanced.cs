@@ -92,22 +92,59 @@ namespace TaskbarMonitorEnhanced
             if(result.ToInt64()<=32)throw new IOException("OWNER_SHELL_OPEN_DENIED");
         }
 
+        internal static string ResolveOwnedDirectory(string trustedRoot, string candidate)
+        {
+            if(String.IsNullOrWhiteSpace(trustedRoot) || String.IsNullOrWhiteSpace(candidate))
+                throw new ArgumentException("Folder path is required.");
+            if(!Path.IsPathRooted(trustedRoot) || !Path.IsPathRooted(candidate))
+                throw new ArgumentException("An absolute local folder path is required.");
+            if(trustedRoot.StartsWith(@"\\",StringComparison.Ordinal) ||
+               candidate.StartsWith(@"\\",StringComparison.Ordinal))
+                throw new ArgumentException("UNC and device paths are not application folders.");
+            string root=Path.GetFullPath(trustedRoot).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+            string folder=Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+            string logs=Path.Combine(root,"Logs");
+            if(!String.Equals(folder,root,StringComparison.OrdinalIgnoreCase) &&
+               !String.Equals(folder,logs,StringComparison.OrdinalIgnoreCase))
+                throw new UnauthorizedAccessException("Only the application data or Logs folder can be opened.");
+            if(!Directory.Exists(folder))
+                throw new DirectoryNotFoundException("Requested application folder does not exist.");
+            // A junction/symlink can point outside the canonical string boundary.
+            // Reject reparse points on both the owned root and selected folder.
+            // This is a point-in-time check; concurrent directory replacement
+            // needs separate native-handle-based acceptance before release.
+            RejectReparseAncestors(root);
+            RejectReparseAncestors(folder);
+
+            // Return an owned folder path, never an executable or a command line.
+            return folder;
+        }
+
+        // Adapted from the existing QA installer CheckRootAncestorsNoReparse
+        // guard: a clean Root/Logs can still be reached THROUGH a parent link.
+        // This is an in-time check and is not a handle-bound TOCTOU defence.
+        internal static void RejectReparseAncestors(string absoluteFolder)
+        {
+            string cursor=Path.GetFullPath(absoluteFolder);
+            while(!String.IsNullOrEmpty(cursor))
+            {
+                if((File.GetAttributes(cursor) & FileAttributes.ReparsePoint)!=0)
+                    throw new UnauthorizedAccessException("A folder ancestor is a reparse point.");
+                string parent=Path.GetDirectoryName(cursor);
+                if(String.IsNullOrEmpty(parent) ||
+                   String.Equals(parent,cursor,StringComparison.OrdinalIgnoreCase))
+                    break;
+                cursor=parent;
+            }
+        }
+
         public static void OpenOwnerFolder(string folder)
         {
-            if(String.IsNullOrWhiteSpace(folder)||!Path.IsPathRooted(folder)
-                ||!Path.IsPathRooted(AppPaths.Root))
-                throw new InvalidDataException("OWNER_FOLDER_SCOPE_INVALID");
-            string full=Path.GetFullPath(folder);
-            string root=Path.GetFullPath(AppPaths.Root);
-            string logs=Path.GetFullPath(AppPaths.Logs);
-            if(!String.Equals(full,root,StringComparison.OrdinalIgnoreCase)
-                &&!String.Equals(full,logs,StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("OWNER_FOLDER_SCOPE_INVALID");
-            if(!Directory.Exists(full)
-                ||(File.GetAttributes(root)&FileAttributes.ReparsePoint)!=0
-                ||(File.GetAttributes(full)&FileAttributes.ReparsePoint)!=0)
-                throw new InvalidDataException("OWNER_FOLDER_UNTRUSTED");
-            OpenPinnedTarget(full);
+            // R357: detect owned-folder and every-ancestor junctions before
+            // Windows Shell opens the requested item. No PATH/argv execution.
+            // This remains a point-in-time check, not an atomic handle lease.
+            string admitted=ResolveOwnedDirectory(AppPaths.Root,folder);
+            OpenPinnedTarget(admitted);
         }
 
         public static void OpenSystemTaskManager()
