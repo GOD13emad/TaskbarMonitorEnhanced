@@ -62,9 +62,27 @@ foreach($n in $need){
 }
 $raw=$packaged
 $start=$raw.IndexOf('if($StatusPipe -cnotmatch',[StringComparison]::Ordinal)
-$end=$raw.IndexOf('$TaskName=',[StringComparison]::Ordinal)
-if($start -lt 0 -or $end -le $start -or $raw.IndexOf('if($StatusPipe -cnotmatch',$start+1,[StringComparison]::Ordinal) -ge 0){throw 'HELPER_HANDSHAKE_NOT_UNIQUE'}
+if($start -lt 0 -or $raw.IndexOf('if($StatusPipe -cnotmatch',$start+1,[StringComparison]::Ordinal) -ge 0){throw 'HELPER_HANDSHAKE_NOT_UNIQUE'}
+# The integrated Helper inserts a Native class before TaskName. Select
+# exactly the existing handshake's four top-level AST statements; never
+# include unrelated code or execute the privileged Helper entry point.
+$statements=@($ast.EndBlock.Statements)
+$matches=@($statements|Where-Object {$_.Extent.StartOffset -eq $start})
+if($matches.Count -ne 1){throw 'R080_HANDSHAKE_AST_GUARD_NOT_UNIQUE'}
+$index=[array]::IndexOf($statements,$matches[0])
+if($index -lt 0 -or $index+3 -ge $statements.Count -or
+   $statements[$index] -isnot [Management.Automation.Language.IfStatementAst] -or
+   $statements[$index+1] -isnot [Management.Automation.Language.AssignmentStatementAst] -or
+   $statements[$index+2] -isnot [Management.Automation.Language.AssignmentStatementAst] -or
+   $statements[$index+3] -isnot [Management.Automation.Language.TryStatementAst] -or
+   !$statements[$index+1].Extent.Text.StartsWith('$script:StatusLogs=') -or
+   !$statements[$index+2].Extent.Text.StartsWith('$script:StatusPipeClient=') -or
+   !$statements[$index+3].Extent.Text.Contains('SENSOR_STATUS_PEER_NOT_VERIFIED')){
+ throw 'R080_HANDSHAKE_AST_CONTRACT_CHANGED'
+}
+$end=$statements[$index+3].Extent.EndOffset
 $handshake=$raw.Substring($start,$end-$start)
+if($handshake.Length -gt 4096 -or $handshake.Contains('Add-Type')){throw 'R080_HANDSHAKE_NOT_BOUNDED'}
 $winps=Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 function Verify-One([string]$kind) {
  $receiver=[Activator]::CreateInstance($receiverType,$true)
@@ -88,6 +106,8 @@ function Verify-One([string]$kind) {
   $psi=[Diagnostics.ProcessStartInfo]::new()
   $psi.FileName=$winps
   $psi.Arguments='-NoProfile -NonInteractive -EncodedCommand '+$cmd
+  if($psi.Arguments.Length -gt 30000){throw 'R080_FIXTURE_COMMAND_LINE_LIMIT'}
+  'R080_BOUNDED_CHILD_COMMAND_CHARS='+$psi.Arguments.Length
   $psi.UseShellExecute=$false
   $psi.CreateNoWindow=$true
   $psi.RedirectStandardError=$true
