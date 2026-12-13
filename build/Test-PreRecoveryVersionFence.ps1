@@ -49,12 +49,14 @@ $methodAt=$source.IndexOf('static void RefuseNewerInstalledVersionBeforeRecovery
 if($methodAt -lt 0){throw 'RECOVERY_FENCE_READ_GUARD_MISSING'}
 $methodBody=$source.Substring($methodAt,[Math]::Min(900,$source.Length-$methodAt))
 
-# Preserve the *actual* missing-state behavior of CurrentInstalledVersion:
-# it throws a specific InvalidOperationException, not FileNotFoundException.
-if($source.IndexOf('sealed class MissingInstallStateException : InvalidOperationException',[StringComparison]::Ordinal) -lt 0 -or
-   $source.IndexOf('throw new MissingInstallStateException();',[StringComparison]::Ordinal) -lt 0 -or
-   $methodBody.IndexOf('catch(MissingInstallStateException)',[StringComparison]::Ordinal) -lt 0){
- throw 'RECOVERY_FENCE_MISSING_STATE_EXCEPTION_NOT_TYPED'
+# Preserve the established installer state reader unmodified. It uses a
+# specific legacy InvalidOperationException on truly absent state only.
+# The pre-recovery guard must filter that exact error without catching
+# unrelated identity, malformed-state or security exceptions.
+if($source.IndexOf('throw new InvalidOperationException("Existing install_state missing; preserve data and refuse ambiguous upgrade.");',[StringComparison]::Ordinal) -lt 0 -or
+   $methodBody.IndexOf('catch(InvalidOperationException error)',[StringComparison]::Ordinal) -lt 0 -or
+   $methodBody.IndexOf('StringComparison.Ordinal',[StringComparison]::Ordinal) -lt 0){
+ throw 'RECOVERY_FENCE_MISSING_STATE_SENTINEL_NOT_EXACT'
 }
 # Real hosted read-only missing-state fixture: no installs, no file or
 # registry modifications. Never probe an already-installed user product.
