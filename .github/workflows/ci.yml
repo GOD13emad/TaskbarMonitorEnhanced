@@ -91,6 +91,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'R357 owner-folder and ancestor junction security regression failed.' }
 
 
+      - name: R326 pinned Main and native ancestor identity (isolated signed OS witness)
+        shell: pwsh
+        run: |
+          $winPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $winPS -PathType Leaf)) { throw 'Windows PowerShell Desktop missing' }
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-R326-RealPinnedMainLaunch-Native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'R326 pinned Main CreateProcess regression failed' }
+
       # R298: this compiles the actual PE-embedded cleanup source, then
       # invokes the pin/delete primitive ONLY on a freshly created Temp fixture.
       # It never invokes the owner uninstall or alters an installed product.
