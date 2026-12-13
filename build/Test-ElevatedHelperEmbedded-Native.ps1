@@ -44,17 +44,29 @@ function CheckCase([string]$mode,[string]$payload,[string]$root,[string]$user) {
         $psi.Verb -cne 'runas' -or -not $psi.UseShellExecute) {
         throw 'TBME_EMBEDDED_HELPER_UAC_HOST_IDENTITY_FAILED'
     }
-    $prefix='-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand '
-    if(-not $psi.Arguments.StartsWith($prefix,[StringComparison]::Ordinal) -or
-       $psi.Arguments.Length -gt 31000 -or $psi.Arguments.Contains('-File ')) {
+    $encodedPrefix='-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand '
+    $fallbackPrefix='-NoProfile -NonInteractive -WindowStyle Hidden -Command "& { '
+    $fallbackSuffix=' }"'
+    if($psi.Arguments.Length -gt 31000 -or $psi.Arguments.Contains('-File ')) {
         throw 'TBME_EMBEDDED_HELPER_COMMAND_MODE_UNSAFE'
     }
-    $encoded=$psi.Arguments.Substring($prefix.Length)
-    $script=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
+    if($psi.Arguments.StartsWith($encodedPrefix,[StringComparison]::Ordinal)) {
+        $encoded=$psi.Arguments.Substring($encodedPrefix.Length)
+        $script=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
+        if($user.Length -ge 3000) {throw 'TBME_EMBEDDED_HELPER_MISSING_LONG_INPUT_FALLBACK'}
+    }elseif($psi.Arguments.StartsWith($fallbackPrefix,[StringComparison]::Ordinal) -and
+           $psi.Arguments.EndsWith($fallbackSuffix,[StringComparison]::Ordinal)) {
+        $script=$psi.Arguments.Substring(
+          $fallbackPrefix.Length,$psi.Arguments.Length-$fallbackPrefix.Length-$fallbackSuffix.Length)
+        if($user.Length -lt 3000) {throw 'TBME_EMBEDDED_HELPER_PREMATURE_COMMAND_FALLBACK'}
+        if($script.Contains('"')) {throw 'TBME_EMBEDDED_HELPER_UNTRUSTED_COMMAND_QUOTE'}
+    }else {
+        throw 'TBME_EMBEDDED_HELPER_UNSAFE_COMMAND_SWITCH'
+    }
     $tokens=$null; $parseErrors=$null
     [void][Management.Automation.Language.Parser]::ParseInput(
       $script,[ref]$tokens,[ref]$parseErrors)
-    if(@($parseErrors).Count -ne 0) {throw 'TBME_EMBEDDED_HELPER_BOOTSTRAP_PARSE_FAILED'}
+    if($parseErrors -and $parseErrors.Count -gt 0) {throw 'TBME_EMBEDDED_HELPER_BOOTSTRAP_PARSE_FAILED'}
     foreach($unsafe in @($marker,$payload,$root,$user)) {
         if($script.Contains($unsafe)) {throw 'TBME_EMBEDDED_HELPER_RAW_INPUT_IN_COMMAND'}
     }

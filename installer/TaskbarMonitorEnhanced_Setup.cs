@@ -144,9 +144,17 @@ internal static partial class SetupProgram
             "$u=d('"+Base64Utf8Argument(user)+"')\n"+
             "& ([ScriptBlock]::Create($code)) -Mode '"+mode+"' -PayloadDir $p -AppRoot $a -UserId $u\n";
         string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        if(encoded.Length>30000)
-            throw new InvalidDataException("Embedded helper command exceeds Windows safe command-line limit.");
-        return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
+        if(encoded.Length<=30000)
+            return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
+        // Reuse the verified R304 long-user-profile fallback: only immutable
+        // PE source and validated Base64 data appear inside the -Command body.
+        // No untrusted quote, PowerShell token or editable Temp script is parsed.
+        if(script.IndexOf('"')>=0 || script.IndexOf('\0')>=0)
+            throw new InvalidDataException("Unexpected token in trusted sensor helper bootstrap.");
+        string fallback="-NoProfile -NonInteractive -WindowStyle Hidden -Command \"& { "+script+" }\"";
+        if(fallback.Length>30000)
+            throw new InvalidDataException("Trusted sensor helper command exceeds Windows safe command-line limit.");
+        return fallback;
     }
 
     static ProcessStartInfo BuildElevatedSensorProcessInfo(string mode,string payload,string appRoot,string user)
