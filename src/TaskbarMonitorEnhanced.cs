@@ -1208,18 +1208,47 @@ namespace TaskbarMonitorEnhanced
             return pinned;
         }
 
-        static ProcessStartInfo BuildPinnedUpdateProcessInfo(FileStream pinned,string expectedRoot)
+        [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+        struct UpdateStartupInfo
+        {
+            public uint cb;
+            public string reserved,desktop,title;
+            public uint x,y,xSize,ySize,xCountChars,yCountChars,fillAttribute,flags;
+            public ushort showWindow,reserved2Length;
+            public IntPtr reserved2,stdInput,stdOutput,stdError;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct UpdateProcessInfo
+        {
+            public IntPtr process,thread;
+            public uint processId,threadId;
+        }
+        [DllImport("kernel32.dll",EntryPoint="CreateProcessW",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        static extern bool CreateUpdateProcess(string applicationName,StringBuilder commandLine,
+            IntPtr processAttributes,IntPtr threadAttributes,[MarshalAs(UnmanagedType.Bool)]bool inheritHandles,
+            uint flags,IntPtr environment,string currentDirectory,ref UpdateStartupInfo startup,out UpdateProcessInfo process);
+        [DllImport("kernel32.dll",EntryPoint="CloseHandle",SetLastError=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        static extern bool CloseUpdateThread(IntPtr handle);
+
+        // Explicit native executable identity and constant argv0. No caller-controlled
+        // string reaches the command line, no Shell or executable search is involved.
+        // Keep the caller's file and ancestor leases alive across the native call.
+        static SafeWaitHandle StartPinnedUpdateProcess(FileStream pinned,string expectedRoot)
         {
             if(pinned==null || !pinned.CanRead)throw new InvalidDataException("Verified update stream unavailable.");
             string path=ResolveUpdateInstallerPath(pinned.Name,expectedRoot);
             UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
-            ProcessStartInfo psi=new ProcessStartInfo();
-            psi.FileName=path;
-            psi.Arguments=String.Empty;
-            psi.WorkingDirectory=Environment.SystemDirectory;
-            psi.UseShellExecute=false;
-            psi.ErrorDialog=false;
-            return psi;
+            UpdateStartupInfo startup=new UpdateStartupInfo();
+            startup.cb=(uint)Marshal.SizeOf(typeof(UpdateStartupInfo));
+            UpdateProcessInfo child;
+            StringBuilder argv=new StringBuilder("TaskbarMonitorEnhanced_Setup.exe");
+            if(!CreateUpdateProcess(path,argv,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,
+                Environment.SystemDirectory,ref startup,out child))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try{return new SafeWaitHandle(child.process,true);}
+            finally{CloseUpdateThread(child.thread);}
         }
 
         internal static string VerifyInstallerBeforeLaunch(string path,string expectedDigest)
@@ -1236,9 +1265,9 @@ namespace TaskbarMonitorEnhanced
             string candidate=ResolveUpdateInstallerPath(path,AppPaths.Updates);
             using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(candidate))
             using(FileStream pinned=OpenPinnedVerifiedUpdateForLaunch(candidate,AppPaths.Updates,expectedDigest))
-            using(Process child=Process.Start(BuildPinnedUpdateProcessInfo(pinned,AppPaths.Updates)))
+            using(SafeWaitHandle child=StartPinnedUpdateProcess(pinned,AppPaths.Updates))
             {
-                if(child==null)throw new InvalidOperationException("Windows did not start the verified update installer.");
+                if(child==null || child.IsInvalid)throw new InvalidOperationException("Windows did not start the verified update installer.");
                 Log.Write("INFO","UPDATE_INSTALLER_STARTED pinnedSha256="+expectedDigest.Trim().Substring(7).ToUpperInvariant()+" path="+candidate);
             }
         }

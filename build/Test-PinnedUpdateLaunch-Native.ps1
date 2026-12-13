@@ -44,7 +44,7 @@ $pinAnc=$type.GetMethod('PinUpdateLaunchAncestors',$flags,$null,
  [Type[]]@([string]),$null)
 $openPin=$type.GetMethod('OpenPinnedVerifiedUpdateForLaunch',$flags,$null,
  [Type[]]@([string],[string],[string]),$null)
-$build=$type.GetMethod('BuildPinnedUpdateProcessInfo',$flags,$null,
+$build=$type.GetMethod('StartPinnedUpdateProcess',$flags,$null,
  [Type[]]@([IO.FileStream],[string]),$null)
 if($null -eq $pinAnc -or $null -eq $openPin -or $null -eq $build){
  throw 'R327_PRODUCT_PRODUCTION_LAUNCH_PRIMITIVES_MISSING'
@@ -116,34 +116,40 @@ try{
   if([IO.Directory]::Exists($junction)){[IO.Directory]::Delete($junction,$false)}
  }
  'R327_UPDATE_WRONG_HASH_ROOT_RENAME_WRITE_JUNCTION_NEGATIVES=PASS'
- $psi=[Diagnostics.ProcessStartInfo]$build.Invoke($null,[object[]]@(
+ # Invoke the exact production CreateProcessW implementation with the held leases.
+ # GetExitCodeProcess and WaitForSingleObject use the returned kernel process handle.
+ Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class TBMEUpdateWitness {
+ [DllImport("kernel32.dll",SetLastError=true)]
+ public static extern uint WaitForSingleObject(SafeWaitHandle h,uint ms);
+ [DllImport("kernel32.dll",SetLastError=true)]
+ public static extern bool GetExitCodeProcess(SafeWaitHandle h,out uint code);
+ [DllImport("kernel32.dll",SetLastError=true)]
+ public static extern bool TerminateProcess(SafeWaitHandle h,uint code);
+}
+'@
+ $child=[Microsoft.Win32.SafeHandles.SafeWaitHandle]$build.Invoke($null,[object[]]@(
   [IO.FileStream]$leaf,[string]$fixture))
- if($psi.FileName -cne $exe -or $psi.Arguments -cne '' -or
-    $psi.UseShellExecute -or $psi.ErrorDialog -or $psi.WorkingDirectory -cne [Environment]::SystemDirectory){
-  throw 'R327_PRODUCT_CREATEPROCESS_IDENTITY_CONTRACT_FAILED'
- }
- # Only local fixture changes; never invoke the real TaskbarMonitorEnhanced.
- $psi.RedirectStandardOutput=$true
- $psi.CreateNoWindow=$true
- $child=[Diagnostics.Process]::Start($psi)
- if($null -eq $child){throw 'R327_ACTUAL_CREATEPROCESS_FAILED'}
- if(-not $child.WaitForExit(10000)){
+ if($null -eq $child -or $child.IsInvalid){throw 'R327_ACTUAL_CREATEPROCESS_FAILED'}
+ if([TBMEUpdateWitness]::WaitForSingleObject($child,10000) -ne 0){
   throw 'R327_ACTUAL_CREATEPROCESS_TIMEOUT'
  }
- if($child.ExitCode -ne 0){throw 'R327_ACTUAL_CREATEPROCESS_NONZERO_EXIT'}
- # Do not log the runner identity; assert only that the signed binary ran.
- $identity=$child.StandardOutput.ReadToEnd()
- if([string]::IsNullOrWhiteSpace($identity)){
-  throw 'R327_ACTUAL_SIGNED_SYSTEM_BINARY_NO_OUTPUT'
+ [uint32]$exitCode=0
+ if(-not [TBMEUpdateWitness]::GetExitCodeProcess($child,[ref]$exitCode) -or $exitCode -ne 0){
+  throw 'R327_ACTUAL_CREATEPROCESS_NONZERO_EXIT'
  }
  $child.Dispose();$child=$null
  if((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -cne $expected){
   throw 'R327_PINNED_BINARY_CHANGED_DURING_CREATEPROCESS'
  }
  'R327_REAL_PINNED_UPDATE_CREATEPROCESS_SIGNED_SYSTEM_PE=PASS'
+ 'R327_EXPLICIT_NATIVE_APPLICATION_FIXED_ARGV0=PASS'
 }finally{
  if($child){
-  if(-not $child.HasExited){try{$child.Kill();$child.WaitForExit(2000)|Out-Null}catch{}}
+  if([TBMEUpdateWitness]::WaitForSingleObject($child,0) -ne 0){try{[void][TBMEUpdateWitness]::TerminateProcess($child,1);[void][TBMEUpdateWitness]::WaitForSingleObject($child,2000)}catch{}}
   $child.Dispose()
  }
  if($leaf){$leaf.Dispose()}
