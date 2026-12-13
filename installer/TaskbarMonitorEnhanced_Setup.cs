@@ -106,13 +106,63 @@ internal static partial class SetupProgram
         }catch{}
     }
 
-    static int ElevatedHelper(string helper,string args,int timeoutMs)
+    // R304 forward-port: the elevated script is immutable Setup-PE content,
+    // not an executable Temp .ps1. All caller-controlled values enter as Base64
+    // data literals; mode is strictly allowlisted. Never skip native Windows UAC.
+    static string BuildElevatedHelperCommand(string mode,string payload,string appRoot,string user)
+    {
+        if(mode!="Install" && mode!="Uninstall")
+            throw new InvalidDataException("Unexpected elevated sensor mode.");
+        string packed;
+        using(Stream source=Resource("Payload.TBME_Setup_Elevated_Helper.ps1"))
+        {
+            if(source==null)throw new InvalidDataException("PE-embedded sensor helper unavailable.");
+            using(StreamReader reader=new StreamReader(source,Encoding.UTF8,true))
+            {
+                string content=reader.ReadToEnd();
+                if(content.Length<1000 || content.Length>120000 || content.IndexOf('\0')>=0)
+                    throw new InvalidDataException("Unexpected embedded sensor helper content.");
+                byte[] bytes=Encoding.UTF8.GetBytes(content);
+                using(MemoryStream compressed=new MemoryStream())
+                {
+                    using(GZipStream zipper=new GZipStream(compressed,CompressionMode.Compress,true))
+                        zipper.Write(bytes,0,bytes.Length);
+                    packed=Convert.ToBase64String(compressed.ToArray());
+                }
+            }
+        }
+        string script=
+            "$ErrorActionPreference='Stop'\n"+
+            "$blob=[Convert]::FromBase64String('"+packed+"')\n"+
+            "$memory=[IO.MemoryStream]::new($blob)\n"+
+            "$zip=[IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionMode]0)\n"+
+            "$reader=[IO.StreamReader]::new($zip,[Text.Encoding]::UTF8)\n"+
+            "try{$code=$reader.ReadToEnd()}finally{$reader.Dispose();$zip.Dispose();$memory.Dispose()}\n"+
+            "function d([string]$s){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))}\n"+
+            "$p=d('"+Base64Utf8Argument(payload)+"')\n"+
+            "$a=d('"+Base64Utf8Argument(appRoot)+"')\n"+
+            "$u=d('"+Base64Utf8Argument(user)+"')\n"+
+            "& ([ScriptBlock]::Create($code)) -Mode '"+mode+"' -PayloadDir $p -AppRoot $a -UserId $u\n";
+        string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        if(encoded.Length>30000)
+            throw new InvalidDataException("Embedded helper command exceeds Windows safe command-line limit.");
+        return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
+    }
+
+    static ProcessStartInfo BuildElevatedSensorProcessInfo(string mode,string payload,string appRoot,string user)
     {
         ProcessStartInfo psi=new ProcessStartInfo();
-        psi.FileName="powershell.exe";
-        psi.Arguments="-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \""+helper+"\" "+args;
+        psi.FileName=TrustedSystemPowerShellPath();
+        psi.WorkingDirectory=Path.GetDirectoryName(psi.FileName);
+        psi.Arguments=BuildElevatedHelperCommand(mode,payload,appRoot,user);
         psi.UseShellExecute=true;
         psi.Verb="runas";
+        return psi;
+    }
+
+    static int ElevatedHelper(string mode,string payload,string appRoot,string user,int timeoutMs)
+    {
+        ProcessStartInfo psi=BuildElevatedSensorProcessInfo(mode,payload,appRoot,user);
 
         Process elevated=null;
         Exception launchError=null;
@@ -693,9 +743,7 @@ internal static partial class SetupProgram
             string user=WindowsIdentity.GetCurrent().Name;
             int helperExit;
             try{
-                helperExit=ElevatedHelper(helper,
-                  "-Mode Install -PayloadDir \""+payload+"\" -AppRoot \""+AppRoot+"\" -UserId \""+user+"\"",
-                  110000);
+                helperExit=ElevatedHelper("Install",payload,AppRoot,user,110000);
             }catch(Exception ex){
                 outcome.Status="DEGRADED";
                 outcome.Message="The application installed successfully. The protected sensor supervisor did not report ready before Setup finished. "+ex.Message+" It will continue starting in the background; protected temperature fields may briefly show N/A.";
@@ -1096,9 +1144,7 @@ foreach($dir in ($dirs|Sort-Object Length -Descending)){
         Extract("Payload.TBME_Setup_Elevated_Helper.ps1",helper);
         string user=WindowsIdentity.GetCurrent().Name;
 
-        int helperExit=ElevatedHelper(helper,
-          "-Mode Uninstall -PayloadDir \""+payload+"\" -AppRoot \""+AppRoot+"\" -UserId \""+user+"\"",
-          90000);
+        int helperExit=ElevatedHelper("Uninstall",payload,AppRoot,user,90000);
         if(helperExit!=0)
             throw new InvalidOperationException("Protected sensor removal failed. Exit code: "+helperExit);
 
