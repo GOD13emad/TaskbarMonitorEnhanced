@@ -302,6 +302,33 @@ internal static partial class SetupProgram
         }
     }
 
+    static string Sha256File(string path)
+    {
+        using(SHA256 sha=SHA256.Create())
+        using(FileStream fs=File.OpenRead(path))
+        {
+            byte[] hash=sha.ComputeHash(fs);
+            StringBuilder b=new StringBuilder();
+            foreach(byte x in hash)b.Append(x.ToString("X2"));
+            return b.ToString();
+        }
+    }
+
+    static string Sha256Resource(string resourceName)
+    {
+        using(Stream s=Resource(resourceName))
+        {
+            if(s==null)throw new InvalidOperationException("Missing embedded resource: "+resourceName);
+            using(SHA256 sha=SHA256.Create())
+            {
+                byte[] hash=sha.ComputeHash(s);
+                StringBuilder b=new StringBuilder();
+                foreach(byte x in hash)b.Append(x.ToString("X2"));
+                return b.ToString();
+            }
+        }
+    }
+
     static void CheckRootAncestorsNoReparse(string absolutePath)
     {
         string cursor=Path.GetFullPath(absolutePath);
@@ -476,33 +503,6 @@ internal static partial class SetupProgram
         psi.ErrorDialog=false;
         return psi;
     }
-    static string Sha256File(string path)
-    {
-        using(SHA256 sha=SHA256.Create())
-        using(FileStream fs=File.OpenRead(path))
-        {
-            byte[] hash=sha.ComputeHash(fs);
-            StringBuilder b=new StringBuilder();
-            foreach(byte x in hash)b.Append(x.ToString("X2"));
-            return b.ToString();
-        }
-    }
-
-    static string Sha256Resource(string resourceName)
-    {
-        using(Stream s=Resource(resourceName))
-        {
-            if(s==null)throw new InvalidOperationException("Missing embedded resource: "+resourceName);
-            using(SHA256 sha=SHA256.Create())
-            {
-                byte[] hash=sha.ComputeHash(s);
-                StringBuilder b=new StringBuilder();
-                foreach(byte x in hash)b.Append(x.ToString("X2"));
-                return b.ToString();
-            }
-        }
-    }
-
     static void WriteBackendState(string backendRoot)
     {
         string library=Path.Combine(backendRoot,"LibreHardwareMonitorLib.dll");
