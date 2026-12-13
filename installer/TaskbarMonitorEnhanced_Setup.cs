@@ -7,6 +7,9 @@ using System.Drawing;
 using System.IO;
 using System.Globalization;
 using System.IO.Compression;
+using System.Threading.Tasks;
+using System.Security.AccessControl;
+using System.IO.Pipes;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -106,13 +109,112 @@ internal static partial class SetupProgram
         }catch{}
     }
 
-    // R304 forward-port: the elevated script is immutable Setup-PE content,
-    // not an executable Temp .ps1. All caller-controlled values enter as Base64
-    // data literals; mode is strictly allowlisted. Never skip native Windows UAC.
-    static string BuildElevatedHelperCommand(string mode,string payload,string appRoot,string user)
+    // R304/R305 forward-port: pass caller data over a one-shot SID-ACL
+    // named pipe after native child-PID/session and random nonce validation.
+    // The elevated PowerShell command contains ONLY immutable Setup-PE helper
+    // bytes and fresh random IPC identifiers, never caller-controlled paths.
+    // Native Windows runas/UAC remains mandatory and unmodified.
+    sealed class SensorRequestServer : IDisposable
     {
-        if(mode!="Install" && mode!="Uninstall")
-            throw new InvalidDataException("Unexpected elevated sensor mode.");
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetNamedPipeClientProcessId(SafePipeHandle handle,out uint pid);
+        readonly NamedPipeServerStream pipe;
+        readonly IAsyncResult connecting;
+        readonly string frame;
+        public readonly string Name;
+        public readonly string Nonce;
+
+        internal static string BuildFrame(string mode,string payload,string root,string user)
+        {
+            if(mode!="Install" && mode!="Uninstall")
+                throw new InvalidDataException("Unsupported protected sensor operation.");
+            string request=mode+"|"+Base64Utf8Argument(payload)+"|"+
+                Base64Utf8Argument(root)+"|"+Base64Utf8Argument(user);
+            if(request.Length>30000 || request.IndexOf('\n')>=0 || request.IndexOf('\r')>=0)
+                throw new InvalidDataException("Bounded sensor IPC frame invalid.");
+            return request;
+        }
+
+        public SensorRequestServer(string mode,string payload,string root,string user)
+        {
+            frame=BuildFrame(mode,payload,root,user);
+            Name="tbme_sensor_request_"+Guid.NewGuid().ToString("N");
+            Nonce=Guid.NewGuid().ToString("N");
+            SecurityIdentifier sid=WindowsIdentity.GetCurrent().User;
+            if(sid==null)throw new InvalidOperationException("Requesting sensor owner SID unavailable.");
+            PipeSecurity acl=new PipeSecurity();
+            acl.SetAccessRuleProtection(true,false);
+            acl.AddAccessRule(new PipeAccessRule(sid,PipeAccessRights.FullControl,AccessControlType.Allow));
+            pipe=new NamedPipeServerStream(Name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous,4096,32768,acl);
+            try{connecting=pipe.BeginWaitForConnection(null,null);}
+            catch{pipe.Dispose();throw;}
+        }
+
+        static string BoundedLine(Stream stream,int maximum)
+        {
+            using(MemoryStream buffer=new MemoryStream())
+            {
+                for(int i=0;i<=maximum;i++)
+                {
+                    int ch=stream.ReadByte();
+                    if(ch<0)throw new IOException("Sensor IPC connection closed without handshake.");
+                    if(ch==10)return new UTF8Encoding(false,true).GetString(buffer.ToArray());
+                    if(i==maximum)throw new InvalidDataException("Sensor IPC frame over limit.");
+                    buffer.WriteByte((byte)ch);
+                }
+            }
+            throw new InvalidDataException("Sensor IPC frame missing terminator.");
+        }
+
+        string ReceiveLine(int limit,int timeoutMs)
+        {
+            Task<string> pending=Task.Factory.StartNew<string>(()=>BoundedLine(pipe,limit));
+            if(!pending.Wait(timeoutMs))
+                throw new TimeoutException("Sensor IPC peer did not complete bounded handshake.");
+            return pending.GetAwaiter().GetResult();
+        }
+
+        public void DeliverTo(Process elevated,int timeoutMs)
+        {
+            if(elevated==null || elevated.HasExited)
+                throw new IOException("Expected elevated sensor process not alive.");
+            if(timeoutMs<1000 || timeoutMs>30000)
+                throw new InvalidDataException("Sensor handshake timeout is outside safe bounds.");
+            if(!connecting.AsyncWaitHandle.WaitOne(timeoutMs))
+                throw new TimeoutException("Elevated sensor process did not connect to private IPC.");
+            pipe.EndWaitForConnection(connecting);
+            if(elevated.HasExited)
+                throw new IOException("Elevated sensor process exited before identity verification.");
+            uint peer;
+            if(!GetNamedPipeClientProcessId(pipe.SafePipeHandle,out peer))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            using(Process parent=Process.GetCurrentProcess())
+            {
+                if(peer!=(uint)elevated.Id || elevated.SessionId!=parent.SessionId)
+                    throw new InvalidDataException("Elevated sensor peer PID/session identity mismatch.");
+            }
+            if(!String.Equals(ReceiveLine(96,10000),"HELLO|"+Nonce,StringComparison.Ordinal))
+                throw new InvalidDataException("Elevated sensor handshake nonce mismatch.");
+            byte[] bytes=Encoding.UTF8.GetBytes(frame+"\n");
+            pipe.Write(bytes,0,bytes.Length);
+            pipe.Flush();
+            if(!String.Equals(ReceiveLine(96,10000),"ACK|"+Nonce,StringComparison.Ordinal))
+                throw new InvalidDataException("Elevated sensor IPC payload receipt mismatch.");
+        }
+
+        public void Dispose()
+        {
+            pipe.Dispose();
+            try{connecting.AsyncWaitHandle.Close();}catch{}
+        }
+    }
+
+    static string BuildElevatedHelperCommand(string pipeName,string nonce)
+    {
+        if(!Regex.IsMatch(pipeName,@"^tbme_sensor_request_[a-f0-9]{32}$") ||
+           !Regex.IsMatch(nonce,@"^[a-f0-9]{32}$"))
+            throw new InvalidDataException("Elevated sensor IPC identifiers are invalid.");
         string packed;
         using(Stream source=Resource("Payload.TBME_Setup_Elevated_Helper.ps1"))
         {
@@ -139,30 +241,22 @@ internal static partial class SetupProgram
             "$reader=[IO.StreamReader]::new($zip,[Text.Encoding]::UTF8)\n"+
             "try{$code=$reader.ReadToEnd()}finally{$reader.Dispose();$zip.Dispose();$memory.Dispose()}\n"+
             "function d([string]$s){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))}\n"+
-            "$p=d('"+Base64Utf8Argument(payload)+"')\n"+
-            "$a=d('"+Base64Utf8Argument(appRoot)+"')\n"+
-            "$u=d('"+Base64Utf8Argument(user)+"')\n"+
-            "& ([ScriptBlock]::Create($code)) -Mode '"+mode+"' -PayloadDir $p -AppRoot $a -UserId $u\n";
+            "function readl([IO.Stream]$s,[int]$max){$buf=[IO.MemoryStream]::new();try{for($i=0;$i -le $max;$i++){$v=$s.ReadByte();if($v -lt 0){throw 'IPC_EOF'};if($v -eq 10){return [Text.Encoding]::UTF8.GetString($buf.ToArray())};if($i -eq $max){throw 'IPC_LIMIT'};$buf.WriteByte([byte]$v)}}finally{$buf.Dispose()}}\n"+
+            "$pipe=[IO.Pipes.NamedPipeClientStream]::new('.','"+pipeName+"',[IO.Pipes.PipeDirection]::InOut)\n"+
+            "try{$pipe.Connect(30000);$hello=[Text.Encoding]::UTF8.GetBytes('HELLO|"+nonce+"'+[char]10);$pipe.Write($hello,0,$hello.Length);$pipe.Flush();$wire=readl $pipe 30000;$fields=$wire.Split('|');if($fields.Length -ne 4){throw 'IPC_FIELDS'};$mode=$fields[0];if($mode -cne 'Install' -and $mode -cne 'Uninstall'){throw 'IPC_MODE'};$p=d($fields[1]);$a=d($fields[2]);$u=d($fields[3]);if([string]::IsNullOrWhiteSpace($p) -or [string]::IsNullOrWhiteSpace($a) -or [string]::IsNullOrWhiteSpace($u)){throw 'IPC_EMPTY'};$ack=[Text.Encoding]::UTF8.GetBytes('ACK|"+nonce+"'+[char]10);$pipe.Write($ack,0,$ack.Length);$pipe.Flush()}finally{$pipe.Dispose()}\n"+
+            "& ([ScriptBlock]::Create($code)) -Mode $mode -PayloadDir $p -AppRoot $a -UserId $u\n";
         string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        if(encoded.Length<=30000)
-            return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
-        // Reuse the verified R304 long-user-profile fallback: only immutable
-        // PE source and validated Base64 data appear inside the -Command body.
-        // No untrusted quote, PowerShell token or editable Temp script is parsed.
-        if(script.IndexOf('"')>=0 || script.IndexOf('\0')>=0)
-            throw new InvalidDataException("Unexpected token in trusted sensor helper bootstrap.");
-        string fallback="-NoProfile -NonInteractive -WindowStyle Hidden -Command \"& { "+script+" }\"";
-        if(fallback.Length>30000)
-            throw new InvalidDataException("Trusted sensor helper command exceeds Windows safe command-line limit.");
-        return fallback;
+        if(encoded.Length>30000)
+            throw new InvalidDataException("Trusted IPC bootstrap exceeds safe Windows command-line limit.");
+        return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
     }
 
-    static ProcessStartInfo BuildElevatedSensorProcessInfo(string mode,string payload,string appRoot,string user)
+    static ProcessStartInfo BuildElevatedSensorProcessInfo(string pipeName,string nonce)
     {
         ProcessStartInfo psi=new ProcessStartInfo();
         psi.FileName=TrustedSystemPowerShellPath();
         psi.WorkingDirectory=Path.GetDirectoryName(psi.FileName);
-        psi.Arguments=BuildElevatedHelperCommand(mode,payload,appRoot,user);
+        psi.Arguments=BuildElevatedHelperCommand(pipeName,nonce);
         psi.UseShellExecute=true;
         psi.Verb="runas";
         return psi;
@@ -170,44 +264,55 @@ internal static partial class SetupProgram
 
     static int ElevatedHelper(string mode,string payload,string appRoot,string user,int timeoutMs)
     {
-        ProcessStartInfo psi=BuildElevatedSensorProcessInfo(mode,payload,appRoot,user);
+        using(SensorRequestServer request=new SensorRequestServer(mode,payload,appRoot,user))
+        {
+            ProcessStartInfo psi=BuildElevatedSensorProcessInfo(request.Name,request.Nonce);
+            Process elevated=null;
+            Exception launchError=null;
+            ManualResetEvent launchFinished=new ManualResetEvent(false);
+            Thread launchThread=new Thread(new ThreadStart(delegate{
+                try{elevated=Process.Start(psi);}
+                catch(Exception ex){launchError=ex;}
+                finally{try{launchFinished.Set();}catch{}}
+            }));
+            launchThread.IsBackground=true;
+            try{launchThread.SetApartmentState(ApartmentState.STA);}catch{}
 
-        Process elevated=null;
-        Exception launchError=null;
-        ManualResetEvent launchFinished=new ManualResetEvent(false);
-        Thread launchThread=new Thread(new ThreadStart(delegate{
-            try{elevated=Process.Start(psi);}
-            catch(Exception ex){launchError=ex;}
-            finally{try{launchFinished.Set();}catch{}}
-        }));
-        launchThread.IsBackground=true;
-        try{launchThread.SetApartmentState(ApartmentState.STA);}catch{}
+            DateTime overallDeadline=DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            launchThread.Start();
 
-        DateTime overallDeadline=DateTime.UtcNow.AddMilliseconds(timeoutMs);
-        launchThread.Start();
+            int launchBudget=Math.Min(30000,Math.Max(1000,timeoutMs));
+            DateTime launchDeadline=DateTime.UtcNow.AddMilliseconds(launchBudget);
+            while(!launchFinished.WaitOne(100) && DateTime.UtcNow<launchDeadline)
+                Application.DoEvents();
+            if(!launchFinished.WaitOne(0))return 125;
+            if(launchError!=null)
+                throw new InvalidOperationException("Could not start protected-sensor helper.",launchError);
+            if(elevated==null)
+                throw new InvalidOperationException("Could not start protected-sensor helper.");
 
-        int launchBudget=Math.Min(30000,Math.Max(1000,timeoutMs));
-        DateTime launchDeadline=DateTime.UtcNow.AddMilliseconds(launchBudget);
-        while(!launchFinished.WaitOne(100) && DateTime.UtcNow<launchDeadline)
-            Application.DoEvents();
-
-        if(!launchFinished.WaitOne(0))
-            return 125;
-
-        if(launchError!=null)
-            throw new InvalidOperationException("Could not start protected-sensor helper.",launchError);
-        if(elevated==null)
-            throw new InvalidOperationException("Could not start protected-sensor helper.");
-
-        while(!elevated.HasExited && DateTime.UtcNow<overallDeadline){
-            Application.DoEvents();
-            Thread.Sleep(100);
+            try
+            {
+                try{request.DeliverTo(elevated,Math.Min(30000,timeoutMs));}
+                catch
+                {
+                    try{if(!elevated.HasExited){elevated.Kill();elevated.WaitForExit(2000);}}catch{}
+                    throw;
+                }
+                while(!elevated.HasExited && DateTime.UtcNow<overallDeadline)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(100);
+                }
+                if(!elevated.HasExited)
+                {
+                    try{elevated.Kill();}catch{}
+                    return 124;
+                }
+                return elevated.ExitCode;
+            }
+            finally{elevated.Dispose();}
         }
-        if(!elevated.HasExited){
-            try{elevated.Kill();}catch{}
-            return 124;
-        }
-        return elevated.ExitCode;
     }
 
     static void Shortcut(string path,string target)
