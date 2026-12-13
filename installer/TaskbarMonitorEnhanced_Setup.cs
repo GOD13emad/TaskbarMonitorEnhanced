@@ -1887,10 +1887,56 @@ internal static partial class SetupProgram
         return outcome;
     }
 
+    // Never replay a transaction journal from a product version newer than
+    // this installer. Pure, version-aware guard supports future 1.7.11+.
+    static void AssertRecoveryVersionFence(string stateVersion,string registryVersion)
+    {
+        System.Version target=new System.Version(Version);
+        foreach(string raw in new string[]{stateVersion,registryVersion})
+        {
+            if(String.IsNullOrWhiteSpace(raw))continue;
+            System.Version installed;
+            if(!System.Version.TryParse(raw,out installed))
+                throw new InvalidDataException("Unrecognized installed version before recovery; no mutation.");
+            if(installed.CompareTo(target)>0)
+                throw new InvalidOperationException("Newer installed product detected; older Setup cannot recover or downgrade it.");
+        }
+    }
+
+    static void RefuseNewerInstalledVersionBeforeRecovery()
+    {
+        // The journal may temporarily remove install_state.json during atomic
+        // swap. Read once (no File.Exists/read race), skipping ONLY genuine
+        // absence; malformed, linked, or inaccessible state must fail closed.
+        string stateVersion=null;
+        try { stateVersion=CurrentInstalledVersion(); }
+        catch(InvalidOperationException error)
+        {
+            // CurrentInstalledVersion's legacy missing-state sentinel uses
+            // InvalidOperationException. Never swallow *other* identity faults.
+            if(!String.Equals(error.Message,
+                "Existing install_state missing; preserve data and refuse ambiguous upgrade.",
+                StringComparison.Ordinal))
+                throw;
+            stateVersion=null;
+        }
+        catch(FileNotFoundException)
+        {
+            stateVersion=null;
+        }
+        string registryVersion=null;
+        using(RegistryKey key=Registry.CurrentUser.OpenSubKey(UninstallKey,false))
+        {
+            if(key!=null)registryVersion=Convert.ToString(key.GetValue("DisplayVersion"));
+        }
+        AssertRecoveryVersionFence(stateVersion,registryVersion);
+    }
+
     static SensorOutcome UpgradeExisting()
     {
         if(!Directory.Exists(AppRoot))throw new InvalidOperationException("Canonical user app root missing; /update cannot create a second installation.");
         CheckNoReparse(AppRoot);
+        RefuseNewerInstalledVersionBeforeRecovery();
         // Recovery must run before AppExe identity checks: an interrupted file swap
         // can temporarily leave the main EXE absent while the exact backup is intact.
         RecoverUpgradeStageIfAny();
