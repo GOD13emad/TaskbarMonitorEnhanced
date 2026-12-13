@@ -1251,6 +1251,170 @@ namespace TaskbarMonitorEnhanced
             finally{CloseUpdateThread(child.thread);}
         }
 
+        // A locally stored digest is not a trust anchor. Bind BOTH installed
+        // executables to the same official immutable versioned release.
+        // A development build or replaced same-version Setup cannot borrow
+        // the older public release's repair admission.
+        static Dictionary<string,object> RepairObject(string json)
+        {
+            Dictionary<string,object> result=new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string,object>;
+            if(result==null)throw new InvalidDataException("Repair release metadata is not an object.");
+            return result;
+        }
+
+        static string UniqueRepairAssetDigest(Dictionary<string,object> release,string version,string name)
+        {
+            object assets;
+            if(!release.TryGetValue("assets",out assets) || !(assets is object[]))
+                throw new InvalidDataException("Repair release assets missing.");
+            string digest=null;
+            foreach(object item in (object[])assets)
+            {
+                Dictionary<string,object> asset=item as Dictionary<string,object>;
+                if(Text(asset,"name")!=name)continue;
+                if(digest!=null)throw new InvalidDataException("Repair release asset is ambiguous.");
+                string url=Text(asset,"browser_download_url");
+                string expected="https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/download/v"+version+"/"+name;
+                digest=Text(asset,"digest");
+                if(!String.Equals(url,expected,StringComparison.Ordinal) || !IsStrictSha256Digest(digest))
+                    throw new InvalidDataException("Repair release asset identity is invalid.");
+            }
+            if(digest==null)throw new InvalidDataException("Required repair release asset missing.");
+            return digest;
+        }
+
+        static string[] ReadRepairReleaseDigests(string json,string version)
+        {
+            if(!Regex.IsMatch(version??"",@"^\d+\.\d+\.\d+$"))
+                throw new InvalidDataException("Repair version is invalid.");
+            Dictionary<string,object> release=RepairObject(json);
+            object immutable,draft,prerelease;
+            if(Text(release,"tag_name")!="v"+version ||
+               Text(release,"html_url")!="https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/tag/v"+version ||
+               !release.TryGetValue("immutable",out immutable) || !(immutable is bool) || !(bool)immutable ||
+               !release.TryGetValue("draft",out draft) || !(draft is bool) || (bool)draft ||
+               !release.TryGetValue("prerelease",out prerelease) || !(prerelease is bool) || (bool)prerelease)
+                throw new InvalidDataException("Repair requires the exact immutable public stable release.");
+            return new[]{UniqueRepairAssetDigest(release,version,ExpectedSetupAssetName(version)),
+                UniqueRepairAssetDigest(release,version,"RELEASE_MANIFEST_v"+version+".json")};
+        }
+
+        static string RepairBytesDigest(byte[] bytes)
+        {
+            using(SHA256 sha=SHA256.Create())
+                return "sha256:"+BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
+        }
+
+        static string ReadRepairMainDigest(byte[] manifestBytes,string version,string setupDigest,string manifestDigest)
+        {
+            if(manifestBytes==null || manifestBytes.Length<1 || manifestBytes.Length>1048576 ||
+               !IsStrictSha256Digest(manifestDigest) ||
+               !String.Equals(RepairBytesDigest(manifestBytes),manifestDigest,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Repair release manifest SHA256 mismatch.");
+            string json=new UTF8Encoding(false,true).GetString(manifestBytes).TrimStart('\uFEFF');
+            Dictionary<string,object> manifest=RepairObject(json);
+            object outputs;
+            if(Text(manifest,"Schema")!="2" || Text(manifest,"Product")!=BuildInfo.Product ||
+               Text(manifest,"Version")!=version || Text(manifest,"Tag")!="v"+version ||
+               !manifest.TryGetValue("RuntimeOutputs",out outputs) || !(outputs is object[]))
+                throw new InvalidDataException("Repair manifest version or runtime identity is invalid.");
+            string main=null,setup=null;
+            foreach(object item in (object[])outputs)
+            {
+                Dictionary<string,object> row=item as Dictionary<string,object>;
+                string name=Text(row,"Name");
+                if(name!="TaskbarMonitorEnhanced.exe" && name!=ExpectedSetupAssetName(version))continue;
+                string digest="sha256:"+Text(row,"SHA256");
+                if(!IsStrictSha256Digest(digest))throw new InvalidDataException("Repair runtime digest is invalid.");
+                if(name=="TaskbarMonitorEnhanced.exe")
+                {
+                    if(main!=null)throw new InvalidDataException("Repair Main identity is ambiguous.");
+                    main=digest;
+                }
+                else
+                {
+                    if(setup!=null)throw new InvalidDataException("Repair Setup identity is ambiguous.");
+                    setup=digest;
+                }
+            }
+            if(main==null || setup==null || !IsStrictSha256Digest(setupDigest) ||
+               !String.Equals(setup,setupDigest,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Repair manifest does not match the immutable Setup asset.");
+            return main;
+        }
+
+        static byte[] ReadBoundedRepairAsset(string url)
+        {
+            using(WebClient wc=Client())
+            using(Stream input=wc.OpenRead(url))
+            using(MemoryStream output=new MemoryStream())
+            {
+                byte[] buffer=new byte[8192];
+                int n;
+                while((n=input.Read(buffer,0,buffer.Length))>0)
+                {
+                    if(output.Length+n>1048576)throw new InvalidDataException("Repair metadata exceeds size limit.");
+                    output.Write(buffer,0,n);
+                }
+                return output.ToArray();
+            }
+        }
+
+        static string ResolveRepairPath(string candidate,string expectedRoot,string name)
+        {
+            if(String.IsNullOrWhiteSpace(candidate) || String.IsNullOrWhiteSpace(expectedRoot) ||
+               !Path.IsPathRooted(candidate) || !Path.IsPathRooted(expectedRoot) ||
+               (name!="Uninstall.exe" && name!="TaskbarMonitorEnhanced.exe"))
+                throw new InvalidDataException("Repair executable identity is incomplete.");
+            string root=Path.GetFullPath(expectedRoot).TrimEnd(Path.DirectorySeparatorChar);
+            string path=Path.GetFullPath(candidate);
+            if(!Regex.IsMatch(root,@"^[A-Za-z]:\\") ||
+               !String.Equals(path,Path.Combine(root,name),StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Repair executable escaped the installed product root.");
+            return path;
+        }
+
+        static SafeWaitHandle StartPinnedRepairProcess(FileStream pinned,string expectedRoot)
+        {
+            if(pinned==null || !pinned.CanRead)throw new InvalidDataException("Verified repair stream unavailable.");
+            string path=ResolveRepairPath(pinned.Name,expectedRoot,"Uninstall.exe");
+            UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
+            UpdateStartupInfo startup=new UpdateStartupInfo();
+            startup.cb=(uint)Marshal.SizeOf(typeof(UpdateStartupInfo));
+            UpdateProcessInfo child;
+            // Setup is asInvoker. Only its protected sensor helper may request
+            // native UAC; never elevate the per-user Uninstall.exe itself.
+            StringBuilder argv=new StringBuilder("Uninstall.exe /repair-sensors");
+            if(!CreateUpdateProcess(path,argv,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,
+                Environment.SystemDirectory,ref startup,out child))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try{return new SafeWaitHandle(child.process,true);}
+            finally{CloseUpdateThread(child.thread);}
+        }
+
+        internal static void StartVerifiedRepair()
+        {
+            string version=BuildInfo.PublicVersion;
+            string root=AppPaths.Root;
+            string main=ResolveRepairPath(Assembly.GetExecutingAssembly().Location,root,"TaskbarMonitorEnhanced.exe");
+            string setup=ResolveRepairPath(Path.Combine(root,"Uninstall.exe"),root,"Uninstall.exe");
+            string releaseJson=new UTF8Encoding(false,true).GetString(ReadBoundedRepairAsset(
+                "https://api.github.com/repos/GOD13emad/TaskbarMonitorEnhanced/releases/tags/v"+version));
+            string[] digests=ReadRepairReleaseDigests(releaseJson,version);
+            byte[] manifest=ReadBoundedRepairAsset(
+                "https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/download/v"+version+"/RELEASE_MANIFEST_v"+version+".json");
+            string mainDigest=ReadRepairMainDigest(manifest,version,digests[0],digests[1]);
+            string actual;
+            using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(setup))
+            using(FileStream mainPin=OpenPinnedInstallerBytes(main,mainDigest,out actual))
+            using(FileStream setupPin=OpenPinnedInstallerBytes(setup,digests[0],out actual))
+            using(SafeWaitHandle child=StartPinnedRepairProcess(setupPin,root))
+            {
+                if(child==null || child.IsInvalid)throw new InvalidOperationException("Windows did not start the verified repair tool.");
+                Log.Write("INFO","SENSOR_REPAIR_STARTED_IMMUTABLE_RELEASE version="+version);
+            }
+        }
+
         internal static string VerifyInstallerBeforeLaunch(string path,string expectedDigest)
         {
             if(String.IsNullOrWhiteSpace(path)||!File.Exists(path))
@@ -8149,26 +8313,18 @@ namespace TaskbarMonitorEnhanced
 
         private void RepairProtectedSensors()
         {
-            try
+            if(MessageBox.Show("Verify the installed release and repair the protected CPU/GPU/storage sensor layer? Windows may request administrator approval for the sensor helper.","Repair protected sensors",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+            repairSensors.Enabled=false;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                string setup=Path.Combine(AppPaths.Root,"Uninstall.exe");
-                if(!File.Exists(setup))
+                try{UpdateManager.StartVerifiedRepair();}
+                catch(Exception ex)
                 {
-                    MessageBox.Show("Repair tool was not found. Re-run the latest Taskbar Monitor Enhanced installer.","Repair protected sensors",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-                    return;
+                    Log.Write("WARN","SENSOR_REPAIR_START_FAIL "+ex.Message);
+                    Ui(delegate{MessageBox.Show("Repair was not started. Verify your connection and install the matching official release if necessary.\r\n"+ex.Message,"Repair protected sensors",MessageBoxButtons.OK,MessageBoxIcon.Warning);});
                 }
-                if(MessageBox.Show("Repair the protected CPU/GPU/storage sensor layer? Windows will request administrator approval.","Repair protected sensors",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
-                ProcessStartInfo psi=new ProcessStartInfo();
-                psi.FileName=setup;psi.Arguments="/repair-sensors";psi.UseShellExecute=true;psi.Verb="runas";
-                Process x=Process.Start(psi);
-                if(x==null)throw new InvalidOperationException("Windows did not start the sensor repair tool.");
-                Log.Write("INFO","SENSOR_REPAIR_STARTED");
-            }
-            catch(Exception ex)
-            {
-                Log.Write("WARN","SENSOR_REPAIR_START_FAIL "+ex.Message);
-                MessageBox.Show(ex.Message,"Repair protected sensors",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            }
+                finally{Ui(delegate{repairSensors.Enabled=true;});}
+            });
         }
 
         private List<HardwareChoice> ChoicesCpu(){return snapshot.CpuDevices.Select(x=>new HardwareChoice{Id=x.Id,Name=x.Name}).ToList();}

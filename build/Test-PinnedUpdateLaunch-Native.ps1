@@ -160,3 +160,68 @@ public static class TBMEUpdateWitness {
   if([IO.Directory]::Exists($fixture)){throw 'R327_FIXTURE_CLEANUP_FAILED'}
  }
 }
+
+# R328: exact immutable release identity and manifest checks, no network,
+# installed product, repair execution, UAC, or real product mutation.
+$releaseReader=$type.GetMethod('ReadRepairReleaseDigests',$flags)
+$manifestReader=$type.GetMethod('ReadRepairMainDigest',$flags)
+$resolveRepair=$type.GetMethod('ResolveRepairPath',$flags)
+if(-not $releaseReader -or -not $manifestReader -or -not $resolveRepair){throw 'R328_REPAIR_METHODS_MISSING'}
+$version='1.7.10'
+$setupName='TaskbarMonitorEnhanced_Setup_1.7.10.exe'
+$manifestName='RELEASE_MANIFEST_v1.7.10.json'
+$prefix='https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/download/v1.7.10/'
+$mainHash='A'*64
+$setupHash='B'*64
+$manifest=[ordered]@{Schema=2;Product='Taskbar Monitor Enhanced';Version=$version;Tag='v1.7.10';RuntimeOutputs=@(
+ [ordered]@{Name='TaskbarMonitorEnhanced.exe';SHA256=$mainHash},
+ [ordered]@{Name=$setupName;SHA256=$setupHash}
+)}
+function RepairManifestBytes($obj){return ,([Text.Encoding]::UTF8.GetBytes(($obj|ConvertTo-Json -Depth 8 -Compress)))}
+function RepairDigest([byte[]]$bytes){
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try{return 'sha256:'+([BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','').ToLowerInvariant())}finally{$sha.Dispose()}
+}
+[byte[]]$bytes=RepairManifestBytes $manifest
+$setupDigest='sha256:'+$setupHash
+$manifestDigest=RepairDigest $bytes
+$release=[ordered]@{tag_name='v1.7.10';html_url='https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/tag/v1.7.10';immutable=$true;draft=$false;prerelease=$false;assets=@(
+ [ordered]@{name=$setupName;digest=$setupDigest;browser_download_url=($prefix+$setupName)},
+ [ordered]@{name=$manifestName;digest=$manifestDigest;browser_download_url=($prefix+$manifestName)}
+)}
+function RepairReleaseJson{return ($release|ConvertTo-Json -Depth 8 -Compress)}
+function AssertRepairRefused([scriptblock]$operation,[string]$label){
+ $rejected=$false
+ try{$null=& $operation}catch{
+  $e=$_.Exception;while($e.InnerException){$e=$e.InnerException}
+  if($e -is [IO.InvalidDataException]){$rejected=$true}else{throw}
+ }
+ if(-not $rejected){throw ('R328_EXPECTED_REJECTION_'+$label)}
+}
+$pair=$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))
+if($pair.Length -ne 2 -or $pair[0] -cne $setupDigest -or $pair[1] -cne $manifestDigest){throw 'R328_RELEASE_DIGEST_PAIR_INVALID'}
+$mainDigest=$manifestReader.Invoke($null,[object[]]@($bytes,$version,$setupDigest,$manifestDigest))
+if($mainDigest -cne ('sha256:'+$mainHash)){throw 'R328_MAIN_DIGEST_MISMATCH'}
+$release.immutable=$false
+AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'MUTABLE'
+$release.immutable=$true
+$release.draft=$true
+AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'DRAFT'
+$release.draft=$false
+$release.prerelease=$true
+AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'PRERELEASE'
+$release.prerelease=$false
+AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),'1.7.11'))} 'WRONG_VERSION'
+$release.assets[0].browser_download_url='https://example.invalid/'+$setupName
+AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'FOREIGN_ASSET'
+$release.assets[0].browser_download_url=$prefix+$setupName
+$release.assets+=@($release.assets[0])
+AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'DUPLICATE_ASSET'
+AssertRepairRefused {$manifestReader.Invoke($null,[object[]]@($bytes,$version,$setupDigest,('sha256:'+('0'*64))))} 'WRONG_MANIFEST_HASH'
+AssertRepairRefused {$manifestReader.Invoke($null,[object[]]@($bytes,$version,('sha256:'+('0'*64)),$manifestDigest))} 'WRONG_SETUP_HASH'
+$manifest.RuntimeOutputs+=@($manifest.RuntimeOutputs[0])
+[byte[]]$duplicate=RepairManifestBytes $manifest
+AssertRepairRefused {$manifestReader.Invoke($null,[object[]]@($duplicate,$version,$setupDigest,(RepairDigest $duplicate)))} 'DUPLICATE_MAIN'
+AssertRepairRefused {$resolveRepair.Invoke($null,[object[]]@((Join-Path $root 'foreign\Uninstall.exe'),$fixture,'Uninstall.exe'))} 'FOREIGN_REPAIR_PATH'
+'R328_IMMUTABLE_REPAIR_RELEASE_AND_MANIFEST_ADMISSION=PASS'
+'R328_REPAIR_NEGATIVE_CASES=10 NO_REPAIR_EXECUTION_OR_UAC'
