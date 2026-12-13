@@ -74,6 +74,16 @@ jobs:
           & $winPS -NoProfile -NonInteractive -File ./build/Test-PreRecoveryVersionFence.ps1 -SetupPath ./build/_out/Setup/TaskbarMonitorEnhanced_Setup_1.7.10.exe
           if ($LASTEXITCODE -ne 0) { throw 'Compiled installer pre-recovery downgrade fence regression failed' }
 
+      - name: Native in-process installer shortcut and foreign-link safety (hosted Windows)
+        shell: pwsh
+        run: |
+          # Run on the Windows Desktop runtime so the compiled net48 Setup can be
+          # reflected. No external PowerShell is launched from product source.
+          $winPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $winPS -PathType Leaf)) { throw 'System Windows PowerShell 5.1 absent' }
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-InstallerShortcut-Native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic installer COM shortcut or foreign-link safety regression failed' }
+
       - name: R357 owner-folder and ancestor NTFS junction regression (19 no-launch cases)
         shell: pwsh
         run: |
