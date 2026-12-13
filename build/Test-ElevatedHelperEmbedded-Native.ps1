@@ -389,10 +389,10 @@ try{
 # R308/R344 protected rollback custody: live Helper AST functions are executed
 # only in a fresh admin-owned disposable GitHub-hosted Windows Temp fixture.
 # NEVER modify owner ProgramFiles, active products, tasks, drivers or profiles.
-if($raw.Contains('Join-Path $PayloadDir ''_sensor_rollback''') -or
-   $compact.Contains('Join-Path $PayloadDir ''_sensor_rollback''') -or
-   $raw.Contains('Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState') -or
-   $compact.Contains('Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState')){
+if($original.Contains('Join-Path $PayloadDir ''_sensor_rollback''') -or
+   $roundtrip.Contains('Join-Path $PayloadDir ''_sensor_rollback''') -or
+   $original.Contains('Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState') -or
+   $roundtrip.Contains('Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState')){
  throw 'TBME_ELEVATED_USER_TEMP_OR_PROFILE_DELETE_REINTRODUCED'
 }
 foreach($required in @(
@@ -405,7 +405,7 @@ foreach($required in @(
     '$stateTs -ge $script:SensorStartedUtc',
     '$ts -ge $script:SensorStartedUtc'
 )){
- if(-not $raw.Contains($required) -or -not $compact.Contains($required)){
+ if(-not $original.Contains($required) -or -not $roundtrip.Contains($required)){
   throw ('TBME_PROTECTED_ROLLBACK_SOURCE_OR_PE_MISSING_'+$required)
  }
 }
