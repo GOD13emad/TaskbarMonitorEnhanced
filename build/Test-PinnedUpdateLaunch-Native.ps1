@@ -234,3 +234,97 @@ AssertRepairRefused {(InvokeRepairNative $manifestReader ([object[]]@($duplicate
 AssertRepairRefused {(InvokeRepairNative $resolveRepair ([object[]]@((Join-Path $root 'foreign\Uninstall.exe'),$fixture,'Uninstall.exe')))} 'FOREIGN_REPAIR_PATH'
 'R328_IMMUTABLE_REPAIR_RELEASE_AND_MANIFEST_ADMISSION=PASS'
 'R328_REPAIR_NEGATIVE_CASES=10 NO_REPAIR_EXECUTION_OR_UAC'
+
+# R329: reuse the R327 hosted-runner fence, kernel wait witness and exact
+# compiled production methods. A purpose-built inert asInvoker PE checks argv;
+# it is not the actual Setup, a signed publisher, or a privileged repair test.
+$repairStart=$type.GetMethod('StartPinnedRepairProcess',$flags)
+$repairOpen=$type.GetMethod('OpenPinnedInstallerBytes',$flags)
+if(-not $repairStart -or -not $repairOpen){throw 'R329_REPAIR_LAUNCH_METHODS_MISSING'}
+$repairFixture=Join-Path $root ('tbme_r329_repair_'+$env:GITHUB_RUN_ID+'_'+$env:GITHUB_RUN_ATTEMPT)
+if([IO.Directory]::Exists($repairFixture) -or [IO.File]::Exists($repairFixture) -or
+   -not [string]::Equals([IO.Path]::GetDirectoryName($repairFixture),$root,[StringComparison]::OrdinalIgnoreCase)){
+ throw 'R329_FIXTURE_PREEXISTING_OR_WRONG_ROOT'
+}
+$repairCreated=$false
+$repairAnc=$null;$repairLeaf=$null;$repairWrongLeaf=$null;$repairChild=$null
+try{
+ [void][IO.Directory]::CreateDirectory($repairFixture)
+ $repairCreated=$true
+ $repairExe=Join-Path $repairFixture 'Uninstall.exe'
+ $witnessSource=Join-Path $repairFixture 'Witness.cs'
+ $witnessManifest=Join-Path $repairFixture 'Witness.manifest'
+ [IO.File]::WriteAllText($witnessSource,@'
+using System;
+using System.IO;
+public static class R329RepairWitness {
+ public static int Main(string[] args) {
+  if(args.Length!=1 || args[0]!="/repair-sensors")return 31;
+  if(!String.Equals(Environment.CurrentDirectory,Environment.SystemDirectory,StringComparison.OrdinalIgnoreCase))return 32;
+  return 73;
+ }
+}
+'@)
+ [IO.File]::WriteAllText($witnessManifest,@'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+ <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+  <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+ </requestedPrivileges></security></trustInfo>
+</assembly>
+'@)
+ $compiler=Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+ if(-not [IO.File]::Exists($compiler)){throw 'R329_NATIVE_FRAMEWORK_COMPILER_MISSING'}
+ & $compiler '/nologo' '/target:exe' ('/out:'+$repairExe) ('/win32manifest:'+$witnessManifest) $witnessSource
+ if($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($repairExe)){throw 'R329_WITNESS_COMPILE_FAILED'}
+ $repairHash=(Get-FileHash -LiteralPath $repairExe -Algorithm SHA256).Hash
+ $repairDigest='sha256:'+$repairHash
+ $wrongName=Join-Path $repairFixture 'Other.exe'
+ [IO.File]::Copy($repairExe,$wrongName,$false)
+ $repairAnc=[IDisposable](InvokeRepairNative $pinAnc ([object[]]@($repairExe)))
+ $repairLeaf=[IO.FileStream](InvokeRepairNative $repairOpen ([object[]]@($repairExe,$repairDigest,'')))
+ $repairWrongLeaf=[IO.FileStream](InvokeRepairNative $repairOpen ([object[]]@($wrongName,$repairDigest,'')))
+ # Dispose any unexpected successful result before failing the negative assertion.
+ function AssertR329LaunchRefused([scriptblock]$operation,[string]$label){
+  $refused=$false
+  try{
+   $unexpected=& $operation
+   if($unexpected){
+    try{if([TBMEUpdateWitness]::WaitForSingleObject($unexpected,1000) -ne 0){
+     [void][TBMEUpdateWitness]::TerminateProcess($unexpected,1)
+     [void][TBMEUpdateWitness]::WaitForSingleObject($unexpected,2000)
+    }}finally{$unexpected.Dispose()}
+   }
+  }catch{
+   $e=$_.Exception;while($e.InnerException){$e=$e.InnerException}
+   if($e -is [IO.InvalidDataException]){$refused=$true}else{throw}
+  }
+  if(-not $refused){throw ('R329_EXPECTED_LAUNCH_REFUSAL_'+$label)}
+ }
+ AssertR329LaunchRefused {InvokeRepairNative $repairStart ([object[]]@($repairLeaf,$root))} 'WRONG_ROOT'
+ AssertR329LaunchRefused {InvokeRepairNative $repairStart ([object[]]@($repairWrongLeaf,$repairFixture))} 'WRONG_NAME'
+ $repairChild=[Microsoft.Win32.SafeHandles.SafeWaitHandle](InvokeRepairNative $repairStart ([object[]]@($repairLeaf,$repairFixture)))
+ if($null -eq $repairChild -or $repairChild.IsInvalid){throw 'R329_CREATEPROCESS_FAILED'}
+ if([TBMEUpdateWitness]::WaitForSingleObject($repairChild,10000) -ne 0){throw 'R329_CREATEPROCESS_TIMEOUT'}
+ [uint32]$repairExit=0
+ if(-not [TBMEUpdateWitness]::GetExitCodeProcess($repairChild,[ref]$repairExit) -or $repairExit -ne 73){
+  throw ('R329_REPAIR_NATIVE_ARGV_OR_CWD_MISMATCH_EXIT_'+$repairExit)
+ }
+ if((Get-FileHash -LiteralPath $repairExe -Algorithm SHA256).Hash -cne $repairHash){throw 'R329_WITNESS_BYTES_CHANGED'}
+ 'R329_REPAIR_NATIVE_ARGV_AND_SYSTEM_CWD=PASS'
+ 'R329_REPAIR_WRONG_ROOT_AND_NAME_REFUSAL=PASS NO_REAL_SETUP_OR_UAC'
+}finally{
+ if($repairChild){
+  if([TBMEUpdateWitness]::WaitForSingleObject($repairChild,0) -ne 0){
+   try{[void][TBMEUpdateWitness]::TerminateProcess($repairChild,1);[void][TBMEUpdateWitness]::WaitForSingleObject($repairChild,2000)}catch{}
+  }
+  $repairChild.Dispose()
+ }
+ if($repairWrongLeaf){$repairWrongLeaf.Dispose()}
+ if($repairLeaf){$repairLeaf.Dispose()}
+ if($repairAnc){$repairAnc.Dispose()}
+ if($repairCreated){
+  [IO.Directory]::Delete($repairFixture,$true)
+  if([IO.Directory]::Exists($repairFixture)){throw 'R329_FIXTURE_CLEANUP_FAILED'}
+ }
+}
