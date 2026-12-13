@@ -110,6 +110,8 @@ $gpuField=$supervisorType.GetField('GpuOutput',$flags)
 $storageField=$supervisorType.GetField('StorageOutput',$flags)
 if(!$brokerField -or !$cpuField -or !$gpuField -or !$storageField){throw 'SUPERVISOR_PATH_FIELDS_MISSING'}
 $cases=1
+$systemLaunchDir=Join-Path ([IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles))) 'TaskbarMonitorEnhanced\SensorBroker'
+$systemLaunchPath=Join-Path $systemLaunchDir 'TaskbarMonitorSensorBroker.exe'
 
 $supervisorFixtures=@(
     [pscustomobject]@{Vector=[string[]]@()},
@@ -128,10 +130,18 @@ foreach($fixture in $supervisorFixtures){
         if(![string]::Equals([string]$pair.field.GetValue($null),[string]$pair.expected,[StringComparison]::OrdinalIgnoreCase)){throw 'SUPERVISOR_OUTPUT_PATH_NOT_FIXED_KNOWN_FOLDER'}
     }
     $cases++
+    # A synthetic admitted root must never become an actual command line.
+    foreach($mode in @('--run-cpu','--run-gpu','--once-storage')){
+        Expect-BuildRejected $mode
+        $cases++
+    }
+    # Set only the comparison guard to the genuine OS-derived value.
+    # BuildBrokerStartInfo returns metadata; no actual process is started.
+    $brokerField.SetValue($null,$systemLaunchPath.PSObject.BaseObject)
     foreach($mode in @('--run-cpu','--run-gpu','--once-storage')){
         $psi=Build-Supervisor $mode
-        if(![string]::Equals($psi.FileName,$brokerPath,[StringComparison]::OrdinalIgnoreCase) -or
-           ![string]::Equals($psi.WorkingDirectory,[IO.Path]::GetDirectoryName($brokerPath),[StringComparison]::OrdinalIgnoreCase) -or
+        if(![string]::Equals($psi.FileName,$systemLaunchPath,[StringComparison]::OrdinalIgnoreCase) -or
+           ![string]::Equals($psi.WorkingDirectory,$systemLaunchDir,[StringComparison]::OrdinalIgnoreCase) -or
            $psi.Arguments -cne $mode -or $psi.UseShellExecute -or !$psi.CreateNoWindow){
             throw 'UNEXPECTED_PROCESS_SPEC'
         }
@@ -193,7 +203,12 @@ foreach($fixture in $brokerNegative){
     if($result.Accepted -or $result.Mode -or $result.OutputLeaf){throw 'UNEXPECTED_BROKER_ARGUMENT_ADMITTED'}
     $cases++
 }
+$brokerField.SetValue($null,$systemLaunchPath.PSObject.BaseObject)
 Expect-BuildRejected '--unsupported-mode'
+$foreignLaunch=Join-Path $env:WINDIR 'System32\cmd.exe'
+$brokerField.SetValue($null,$foreignLaunch.PSObject.BaseObject)
+Expect-BuildRejected '--run-cpu'
+$cases++
 $cases++
 # Refuse a noncanonical executable directory using the same production method.
 $invalid=New-Object 'object[]' 5

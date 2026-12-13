@@ -796,11 +796,20 @@ internal static class TaskbarMonitorSensorSupervisor
             case "--once-storage": argument="--once-storage"; break;
             default: throw new ArgumentException("Unsupported sensor broker mode.","mode");
         }
-        if(String.IsNullOrWhiteSpace(BrokerPath)||!Path.IsPathRooted(BrokerPath))
+        // Derive both process identity and working directory independently
+        // from the OS Known Folder. The admitted field is only a comparison
+        // guard, never a source for the process command or its directory.
+        string programFiles=Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if(String.IsNullOrWhiteSpace(programFiles)||!Path.IsPathRooted(programFiles))
+            throw new InvalidOperationException("System ProgramFiles is unavailable.");
+        string launchDirectory=Path.Combine(Path.GetFullPath(programFiles),
+            "TaskbarMonitorEnhanced","SensorBroker");
+        string launchPath=Path.Combine(launchDirectory,"TaskbarMonitorSensorBroker.exe");
+        if(!String.Equals(BrokerPath,launchPath,StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Sensor broker launch contract not admitted.");
-        return new ProcessStartInfo(BrokerPath,argument)
+        return new ProcessStartInfo(launchPath,argument)
         {
-            WorkingDirectory=Path.GetDirectoryName(BrokerPath),
+            WorkingDirectory=launchDirectory,
             UseShellExecute=false,
             CreateNoWindow=true
         };
