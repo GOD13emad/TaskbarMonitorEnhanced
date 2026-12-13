@@ -3247,52 +3247,6 @@ namespace TaskbarMonitorEnhanced
             if(preferSample)d.Source=sample.Source;
         }
 
-        private List<GpuTelemetrySample> ReadNvidiaSmiAll()
-        {
-            List<GpuTelemetrySample> r=new List<GpuTelemetrySample>();string exe=FindNvidiaSmi();if(exe==null)return r;
-            try
-            {
-                ProcessStartInfo psi=new ProcessStartInfo();psi.FileName=exe;psi.Arguments="--query-gpu=index,name,pci.bus_id,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits";psi.UseShellExecute=false;psi.CreateNoWindow=true;psi.RedirectStandardOutput=true;psi.RedirectStandardError=true;
-                using(Process p=Process.Start(psi)){if(p==null)return r;if(!p.WaitForExit(1500)){try{p.Kill();}catch{};return r;}string stdout=p.StandardOutput.ReadToEnd();if(p.ExitCode!=0)return r;using(StringReader sr=new StringReader(stdout)){string line;while((line=sr.ReadLine())!=null){if(String.IsNullOrWhiteSpace(line))continue;string[] a=line.Split(',');if(a.Length<7)continue;GpuTelemetrySample g=new GpuTelemetrySample();g.Valid=true;g.Source="NVIDIA_SMI";g.HardwareName=a[1].Trim();g.HardwareId="NVIDIA:"+a[2].Trim();int idx;if(Int32.TryParse(a[0].Trim(),out idx))g.AdapterIndex=idx;float f;if(Single.TryParse(a[3].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out f)){g.Load=Clamp(f,0,100);g.LoadValid=true;}if(Single.TryParse(a[4].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out f))g.VramUsedGb=f/1024f;if(Single.TryParse(a[5].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out f))g.VramTotalGb=f/1024f;if(Single.TryParse(a[6].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out f)&&f>=5&&f<=130){g.Temperature=f;g.TemperatureValid=true;}r.Add(g);}}}
-            }catch(Exception ex){Log.Write("WARN","NVIDIA_SMI_MULTI "+ex.Message);}
-            return r;
-        }
-
-        private void EnrichNvidiaSmiDetails(List<GpuTelemetrySample> samples)
-        {
-            string exe=FindNvidiaSmi();if(exe==null||samples==null||samples.Count==0)return;
-            try
-            {
-                ProcessStartInfo psi=new ProcessStartInfo();
-                psi.FileName=exe;
-                psi.Arguments="--query-gpu=index,clocks.current.graphics,clocks.current.memory,pcie.link.gen.current,pcie.link.width.current --format=csv,noheader,nounits";
-                psi.UseShellExecute=false;psi.CreateNoWindow=true;psi.RedirectStandardOutput=true;psi.RedirectStandardError=true;
-                using(Process p=Process.Start(psi))
-                {
-                    if(p==null)return;
-                    if(!p.WaitForExit(1200)){try{p.Kill();}catch{}return;}
-                    string stdout=p.StandardOutput.ReadToEnd();if(p.ExitCode!=0)return;
-                    using(StringReader sr=new StringReader(stdout))
-                    {
-                        string line;
-                        while((line=sr.ReadLine())!=null)
-                        {
-                            string[] a=line.Split(',');if(a.Length<5)continue;
-                            int idx;if(!Int32.TryParse(a[0].Trim(),out idx))continue;
-                            GpuTelemetrySample g=samples.FirstOrDefault(x=>x.AdapterIndex==idx);
-                            if(g==null)continue;
-                            float f;int n;
-                            if(Single.TryParse(a[1].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out f)&&f>0){g.CoreClockMHz=f;g.CoreClockValid=true;}
-                            if(Single.TryParse(a[2].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out f)&&f>0){g.MemoryClockMHz=f;g.MemoryClockValid=true;}
-                            if(Int32.TryParse(a[3].Trim(),out n)&&n>0)g.PcieGeneration=n;
-                            if(Int32.TryParse(a[4].Trim(),out n)&&n>0)g.PcieWidth=n;
-                        }
-                    }
-                }
-            }
-            catch(Exception ex){Log.Write("WARN","NVIDIA_SMI_DETAILS "+ex.Message);}
-        }
-
         private void ReadGpuIfDue()
         {
             if((DateTime.UtcNow-lastGpuQuery).TotalMilliseconds<1800)return;lastGpuQuery=DateTime.UtcNow;List<GpuTelemetrySample> merged=new List<GpuTelemetrySample>();
@@ -3301,8 +3255,7 @@ namespace TaskbarMonitorEnhanced
             {
                 try{foreach(GpuTelemetrySample x in windowsGpuReader.ReadAll())MergeGpu(merged,x,false);}catch(Exception ex){Log.Write("WARN","GPU_WDDM_FALLBACK "+ex.Message);}
             }
-            // R15 narrow diagnostic: external NVIDIA SMI primary query disabled; WDDM + LHM remain active.
-            // R15 narrow diagnostic: external NVIDIA SMI detail query disabled; all other v1.1.0 behavior unchanged.
+            // R15 accepted: direct NVIDIA SMI process execution retired; WDDM and isolated hardware broker remain active.
             try
             {
                 GpuTelemetrySample amd=merged.Where(x=>IsAmdName(x.HardwareName)&&!x.TemperatureValid).OrderByDescending(x=>x.LoadValid?x.Load:-1).FirstOrDefault();
@@ -3310,11 +3263,6 @@ namespace TaskbarMonitorEnhanced
             }catch(Exception ex){Log.Write("WARN","GPU_ADLX_MULTI "+ex.Message);}
             List<GpuDeviceSnapshot> devices=new List<GpuDeviceSnapshot>();int i=0;foreach(GpuTelemetrySample x in merged){GpuDeviceSnapshot d=new GpuDeviceSnapshot();d.Id=String.IsNullOrWhiteSpace(x.HardwareId)?("GPU:"+i):x.HardwareId;d.Name=String.IsNullOrWhiteSpace(x.HardwareName)?("GPU "+i):x.HardwareName;d.Source=x.Source;d.Usage=x.Load;d.UsageAvailable=x.LoadValid;d.Temperature=x.Temperature;d.TemperatureAvailable=x.TemperatureValid;d.VramUsedGb=Math.Max(0,x.VramUsedGb);d.VramTotalGb=Math.Max(0,x.VramTotalGb);d.CoreClockMHz=x.CoreClockMHz;d.MemoryClockMHz=x.MemoryClockMHz;d.CoreClockAvailable=x.CoreClockValid;d.MemoryClockAvailable=x.MemoryClockValid;d.PowerW=x.PowerW;d.PowerAvailable=x.PowerValid;d.FanRpm=x.FanRpm;d.FanRpmAvailable=x.FanRpmValid;d.FanPercent=x.FanPercent;d.FanPercentAvailable=x.FanPercentValid;d.PcieGeneration=x.PcieGeneration;d.PcieWidth=x.PcieWidth;devices.Add(d);i++;}
             lastGpuDevices=devices;GpuDeviceSnapshot temp=devices.Where(x=>x.TemperatureAvailable).OrderByDescending(x=>x.UsageAvailable?x.Usage:-1).FirstOrDefault();if(temp!=null)lastGpuTempSource=temp.Source??lastGpuTempSource;
-        }
-
-        private static string FindNvidiaSmi()
-        {
-            string[] c=new string[]{Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"NVIDIA Corporation","NVSMI","nvidia-smi.exe"),Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"System32","nvidia-smi.exe")};foreach(string x in c)if(File.Exists(x))return x;return null;
         }
 
         public void Dispose()
