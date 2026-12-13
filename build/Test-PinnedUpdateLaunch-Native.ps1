@@ -190,6 +190,15 @@ $release=[ordered]@{tag_name='v1.7.10';html_url='https://github.com/GOD13emad/Ta
  [ordered]@{name=$manifestName;digest=$manifestDigest;browser_download_url=($prefix+$manifestName)}
 )}
 function RepairReleaseJson{return ($release|ConvertTo-Json -Depth 8 -Compress)}
+# Windows PowerShell 5.1 wraps pipeline-produced strings/arrays in PSObject.
+# Reflection requires the actual CLR types; preserve each argument as one slot.
+function InvokeRepairNative([Reflection.MethodInfo]$method,[object[]]$values){
+ $native=[object[]]::new($values.Length)
+ for($i=0;$i -lt $values.Length;$i++){
+  if($null -ne $values[$i]){$native[$i]=$values[$i].PSObject.BaseObject}
+ }
+ return ,($method.Invoke($null,$native))
+}
 function AssertRepairRefused([scriptblock]$operation,[string]$label){
  $rejected=$false
  try{$null=& $operation}catch{
@@ -198,30 +207,30 @@ function AssertRepairRefused([scriptblock]$operation,[string]$label){
  }
  if(-not $rejected){throw ('R328_EXPECTED_REJECTION_'+$label)}
 }
-$pair=$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))
+$pair=(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),$version)))
 if($pair.Length -ne 2 -or $pair[0] -cne $setupDigest -or $pair[1] -cne $manifestDigest){throw 'R328_RELEASE_DIGEST_PAIR_INVALID'}
-$mainDigest=$manifestReader.Invoke($null,[object[]]@($bytes,$version,$setupDigest,$manifestDigest))
+$mainDigest=(InvokeRepairNative $manifestReader ([object[]]@($bytes,$version,$setupDigest,$manifestDigest)))
 if($mainDigest -cne ('sha256:'+$mainHash)){throw 'R328_MAIN_DIGEST_MISMATCH'}
 $release.immutable=$false
-AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'MUTABLE'
+AssertRepairRefused {(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),$version)))} 'MUTABLE'
 $release.immutable=$true
 $release.draft=$true
-AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'DRAFT'
+AssertRepairRefused {(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),$version)))} 'DRAFT'
 $release.draft=$false
 $release.prerelease=$true
-AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'PRERELEASE'
+AssertRepairRefused {(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),$version)))} 'PRERELEASE'
 $release.prerelease=$false
-AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),'1.7.11'))} 'WRONG_VERSION'
+AssertRepairRefused {(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),'1.7.11')))} 'WRONG_VERSION'
 $release.assets[0].browser_download_url='https://example.invalid/'+$setupName
-AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'FOREIGN_ASSET'
+AssertRepairRefused {(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),$version)))} 'FOREIGN_ASSET'
 $release.assets[0].browser_download_url=$prefix+$setupName
 $release.assets+=@($release.assets[0])
-AssertRepairRefused {$releaseReader.Invoke($null,[object[]]@((RepairReleaseJson),$version))} 'DUPLICATE_ASSET'
-AssertRepairRefused {$manifestReader.Invoke($null,[object[]]@($bytes,$version,$setupDigest,('sha256:'+('0'*64))))} 'WRONG_MANIFEST_HASH'
-AssertRepairRefused {$manifestReader.Invoke($null,[object[]]@($bytes,$version,('sha256:'+('0'*64)),$manifestDigest))} 'WRONG_SETUP_HASH'
+AssertRepairRefused {(InvokeRepairNative $releaseReader ([object[]]@((RepairReleaseJson),$version)))} 'DUPLICATE_ASSET'
+AssertRepairRefused {(InvokeRepairNative $manifestReader ([object[]]@($bytes,$version,$setupDigest,('sha256:'+('0'*64)))))} 'WRONG_MANIFEST_HASH'
+AssertRepairRefused {(InvokeRepairNative $manifestReader ([object[]]@($bytes,$version,('sha256:'+('0'*64)),$manifestDigest)))} 'WRONG_SETUP_HASH'
 $manifest.RuntimeOutputs+=@($manifest.RuntimeOutputs[0])
 [byte[]]$duplicate=RepairManifestBytes $manifest
-AssertRepairRefused {$manifestReader.Invoke($null,[object[]]@($duplicate,$version,$setupDigest,(RepairDigest $duplicate)))} 'DUPLICATE_MAIN'
-AssertRepairRefused {$resolveRepair.Invoke($null,[object[]]@((Join-Path $root 'foreign\Uninstall.exe'),$fixture,'Uninstall.exe'))} 'FOREIGN_REPAIR_PATH'
+AssertRepairRefused {(InvokeRepairNative $manifestReader ([object[]]@($duplicate,$version,$setupDigest,(RepairDigest $duplicate))))} 'DUPLICATE_MAIN'
+AssertRepairRefused {(InvokeRepairNative $resolveRepair ([object[]]@((Join-Path $root 'foreign\Uninstall.exe'),$fixture,'Uninstall.exe')))} 'FOREIGN_REPAIR_PATH'
 'R328_IMMUTABLE_REPAIR_RELEASE_AND_MANIFEST_ADMISSION=PASS'
 'R328_REPAIR_NEGATIVE_CASES=10 NO_REPAIR_EXECUTION_OR_UAC'
