@@ -2,7 +2,10 @@ param(
     [Parameter(Mandatory=$true)][ValidateSet('Install','Uninstall')][string]$Mode,
     [Parameter(Mandatory=$true)][string]$PayloadDir,
     [Parameter(Mandatory=$true)][string]$AppRoot,
-    [Parameter(Mandatory=$true)][string]$UserId
+    [Parameter(Mandatory=$true)][string]$UserId,
+    [string]$ExpectedBrokerSHA256,
+    [string]$ExpectedSupervisorSHA256,
+    [string]$ExpectedBackendZipSHA256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -120,6 +123,103 @@ $validatedSensorSid=Assert-SensorPrivilegedBoundary $Mode $PayloadDir $AppRoot $
 if($Mode -ceq 'Install' -and (Test-Path -LiteralPath (Join-Path $PayloadDir 'PawnIO_setup.exe'))){
     throw 'SENSOR_UNTRUSTED_PAWNIO_PAYLOAD_REFUSED'
 }
+# Resource SHA256 values come from the running Setup PE, never from Temp.
+# Fail closed BEFORE the first elevated log, service or ProgramFiles mutation.
+function Open-VerifiedSensorResource([string]$LiteralPath,[string]$Expected){
+    if($Expected -cnotmatch '^[0-9A-F]{64}$'){throw 'SENSOR_RESOURCE_EXPECTED_HASH_MISSING'}
+    Assert-SensorBoundaryNoReparse $LiteralPath
+    $pinned=[IO.FileStream]::new([IO.Path]::GetFullPath($LiteralPath),
+        [IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try{
+        if($pinned.Length -lt 1 -or $pinned.Length -gt 134217728){
+            throw 'SENSOR_RESOURCE_SIZE_REFUSED'
+        }
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$digest=[BitConverter]::ToString($sha.ComputeHash($pinned)).Replace('-','')}
+        finally{$sha.Dispose()}
+        if(-not [string]::Equals($digest,$Expected,[StringComparison]::Ordinal)){
+            throw 'SENSOR_RESOURCE_SHA256_MISMATCH'
+        }
+        $pinned.Position=0
+        return $pinned
+    }catch{$pinned.Dispose();throw}
+}
+function Copy-VerifiedSensorResource([IO.FileStream]$InputFile,[string]$Destination){
+    if($null -eq $InputFile -or -not $InputFile.CanRead){
+        throw 'SENSOR_RESOURCE_PIN_MISSING'
+    }
+    Assert-SensorBoundaryNoReparse $Destination
+    $InputFile.Position=0
+    $output=[IO.FileStream]::new($Destination,[IO.FileMode]::Create,
+        [IO.FileAccess]::Write,[IO.FileShare]::None)
+    try{$InputFile.CopyTo($output);$output.Flush($true)}
+    finally{$output.Dispose()}
+}
+function Expand-VerifiedSensorBackend([IO.FileStream]$InputZip,[string]$DestinationRoot){
+    if($null -eq $InputZip -or -not $InputZip.CanRead){
+        throw 'SENSOR_BACKEND_PIN_MISSING'
+    }
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    $InputZip.Position=0
+    $archive=[IO.Compression.ZipArchive]::new($InputZip,[IO.Compression.ZipArchiveMode]::Read,$true)
+    $canonicalRoot=[IO.Path]::GetFullPath($DestinationRoot).TrimEnd('\')+'\'
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    [long]$total=0
+    $count=0
+    try{
+        foreach($entry in $archive.Entries){
+            $count++
+            if($count -gt 512){throw 'SENSOR_BACKEND_ENTRY_COUNT_REFUSED'}
+            $name=[string]$entry.FullName
+            if([string]::IsNullOrWhiteSpace($name) -or $name.Contains('\') -or
+               $name.StartsWith('/') -or $name.Contains(':') -or $name.Length -gt 240){
+                throw 'SENSOR_BACKEND_ENTRY_PATH_REFUSED'
+            }
+            $segments=$name.TrimEnd('/').Split('/')
+            if(@($segments|Where-Object {$_ -ceq '' -or $_ -ceq '.' -or $_ -ceq '..'}).Count){
+                throw 'SENSOR_BACKEND_ENTRY_TRAVERSAL_REFUSED'
+            }
+            $relative=$name.TrimEnd('/').Replace('/','\')
+            $dest=[IO.Path]::GetFullPath([IO.Path]::Combine($DestinationRoot,$relative))
+            if(-not $dest.StartsWith($canonicalRoot,[StringComparison]::OrdinalIgnoreCase)){
+                throw 'SENSOR_BACKEND_ENTRY_ESCAPED_ROOT'
+            }
+            if(-not $seen.Add($dest)){throw 'SENSOR_BACKEND_DUPLICATE_ENTRY'}
+            Assert-SensorBoundaryNoReparse $dest
+            if($name.EndsWith('/')){
+                [void][IO.Directory]::CreateDirectory($dest)
+                continue
+            }
+            if($entry.Length -lt 0 -or $entry.Length -gt 134217728){
+                throw 'SENSOR_BACKEND_FILE_SIZE_REFUSED'
+            }
+            $total+=$entry.Length
+            if($total -gt 268435456){throw 'SENSOR_BACKEND_TOTAL_SIZE_REFUSED'}
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+            $input=$entry.Open()
+            try{
+                $output=[IO.FileStream]::new($dest,[IO.FileMode]::Create,
+                    [IO.FileAccess]::Write,[IO.FileShare]::None)
+                try{$input.CopyTo($output);$output.Flush($true)}
+                finally{$output.Dispose()}
+            }finally{$input.Dispose()}
+        }
+    }finally{$archive.Dispose()}
+    if(-not [IO.File]::Exists([IO.Path]::Combine($DestinationRoot,'LibreHardwareMonitorLib.dll'))){
+        throw 'SENSOR_BACKEND_PINNED_LIBRARY_MISSING'
+    }
+}
+if($Mode -ceq 'Install'){
+    $script:PinnedBroker=Open-VerifiedSensorResource (
+        Join-Path $PayloadDir 'TaskbarMonitorSensorBroker.exe') $ExpectedBrokerSHA256
+    $script:PinnedSupervisor=Open-VerifiedSensorResource (
+        Join-Path $PayloadDir 'TaskbarMonitorSensorSupervisor.exe') $ExpectedSupervisorSHA256
+    $script:PinnedBackendZip=Open-VerifiedSensorResource (
+        Join-Path $PayloadDir 'LibreHardwareMonitor.zip') $ExpectedBackendZipSHA256
+}
+
+
+
 $TaskName='TaskbarMonitorEnhanced Sensor Broker'
 $BrokerRoot=Join-Path $env:ProgramFiles 'TaskbarMonitorEnhanced\SensorBroker'
 $LogsRoot=Join-Path $AppRoot 'Logs'
@@ -318,7 +418,6 @@ if($Mode -eq 'Uninstall'){
 
 $BrokerPayload=Join-Path $PayloadDir 'TaskbarMonitorSensorBroker.exe'
 $SupervisorPayload=Join-Path $PayloadDir 'TaskbarMonitorSensorSupervisor.exe'
-$PawnPayload=Join-Path $PayloadDir 'PawnIO_setup.exe'
 $BackendRoot=Join-Path $AppRoot 'SensorBackend\LibreHardwareMonitor-0.9.6'
 $LiveJson=Join-Path $AppRoot 'cpu_temp_broker.json'
 $GpuJson=Join-Path $AppRoot 'gpu_temp_broker.json'
@@ -348,7 +447,7 @@ $pawnAlreadyCompatible=$false
 if($existingPawn){
     try{if([version]$existingPawn -ge [version]'2.2.0'){$pawnAlreadyCompatible=$true}}catch{}
 }
-if(-not $pawnAlreadyCompatible -and !(Test-Path -LiteralPath $PawnPayload -PathType Leaf)){
+if(-not $pawnAlreadyCompatible){
     $ActiveArchitecture='PAWNIO_EXTERNAL_INSTALL_REQUIRED'
     Write-Log 'PAWNIO_UPSTREAM_EXTERNAL_INSTALL_REQUIRED no bundled proprietary binary and no silent driver download'
     Write-Result 'DEGRADED' ('Optional protected hardware sensors require the official PawnIO 2.2.0 driver, installed separately with user consent from https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0 . The main application works without it and unavailable temperatures show N/A. No driver or protected sensor service was modified.') 'EXTERNAL_INSTALL_REQUIRED' $null $false $false $false
@@ -365,43 +464,7 @@ $pawnStatus='ALREADY_PRESENT'
 $pawnExit=$null
 $rebootRequired=$false
 $installedPawn=Get-PawnIOVersion
-$needPawn=$true
-if($installedPawn){
-    try{
-        if([version]$installedPawn -ge [version]'2.2.0'){$needPawn=$false}
-    }catch{}
-}
-
-if($needPawn){
-    $pawnStatus='STARTING'
-    Write-Log 'PAWNIO_INSTALL_START timeoutSec=60'
-    try{
-        $pawnProcess=Start-Process -FilePath $PawnPayload -ArgumentList '-install -silent' -PassThru
-        if(-not $pawnProcess.WaitForExit(60000)){
-            Write-Log "PAWNIO_TIMEOUT pid=$($pawnProcess.Id)"
-            try{Stop-Process -Id $pawnProcess.Id -Force -ErrorAction SilentlyContinue}catch{}
-            $pawnStatus='TIMEOUT'
-        }else{
-            $pawnExit=[int]$pawnProcess.ExitCode
-            if($pawnExit -eq 0){
-                $pawnStatus='INSTALLED'
-                Write-Log 'PAWNIO_INSTALL_PASS exit=0'
-            }elseif($pawnExit -eq 3010){
-                $pawnStatus='REBOOT_REQUIRED'
-                $rebootRequired=$true
-                Write-Log 'PAWNIO_INSTALL_REBOOT_REQUIRED exit=3010'
-            }else{
-                $pawnStatus='FAILED'
-                Write-Log "PAWNIO_INSTALL_FAILED exit=$pawnExit"
-            }
-        }
-    }catch{
-        $pawnStatus='EXCEPTION'
-        Write-Log ('PAWNIO_INSTALL_EXCEPTION '+$_.Exception.ToString())
-    }
-}else{
-    Write-Log "PAWNIO_ALREADY_PRESENT version=$installedPawn"
-}
+Write-Log "PAWNIO_ALREADY_PRESENT version=$installedPawn"
 
 $taskInstalled=$false
 try{
@@ -419,16 +482,11 @@ try{
     Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState -Force -ErrorAction SilentlyContinue
 
     New-Item -ItemType Directory -Force -Path $BrokerRoot|Out-Null
-    Copy-Item -LiteralPath $BrokerPayload -Destination (Join-Path $BrokerRoot 'TaskbarMonitorSensorBroker.exe') -Force
-    Copy-Item -LiteralPath $SupervisorPayload -Destination (Join-Path $BrokerRoot 'TaskbarMonitorSensorSupervisor.exe') -Force
+    Copy-VerifiedSensorResource $script:PinnedBroker (Join-Path $BrokerRoot 'TaskbarMonitorSensorBroker.exe')
+    Copy-VerifiedSensorResource $script:PinnedSupervisor (Join-Path $BrokerRoot 'TaskbarMonitorSensorSupervisor.exe')
 
-    Get-ChildItem -LiteralPath $BackendRoot -File -Recurse | ForEach-Object {
-        $relative=$_.FullName.Substring($BackendRoot.Length).TrimStart('\')
-        $destination=Join-Path $BrokerRoot $relative
-        $parent=Split-Path -Parent $destination
-        if($parent){New-Item -ItemType Directory -Force -Path $parent|Out-Null}
-        Copy-Item -LiteralPath $_.FullName -Destination $destination -Force
-    }
+    # No recursive copy from the user-editable AppRoot library tree.
+    Expand-VerifiedSensorBackend $script:PinnedBackendZip $BrokerRoot
 
     Import-Module ScheduledTasks
     $SupervisorExe=Join-Path $BrokerRoot 'TaskbarMonitorSensorSupervisor.exe'

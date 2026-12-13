@@ -76,8 +76,21 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $Payload 'TaskbarMonitorSensorBroker.exe'),[byte[]](1,2,3))
     [IO.File]::WriteAllBytes((Join-Path $Payload 'TaskbarMonitorSensorSupervisor.exe'),[byte[]](1,2,3))
     [IO.File]::WriteAllBytes((Join-Path $App 'SensorBackend\LibreHardwareMonitor-0.9.6\LibreHardwareMonitorLib.dll'),[byte[]](1,2,3))
+    [IO.File]::WriteAllBytes((Join-Path $Payload 'LibreHardwareMonitor.zip'),[byte[]](1,2,3))
+    $brokerHash=(Get-FileHash -LiteralPath (Join-Path $Payload 'TaskbarMonitorSensorBroker.exe') -Algorithm SHA256).Hash
+    $supervisorHash=(Get-FileHash -LiteralPath (Join-Path $Payload 'TaskbarMonitorSensorSupervisor.exe') -Algorithm SHA256).Hash
+    $backendHash=(Get-FileHash -LiteralPath (Join-Path $Payload 'LibreHardwareMonitor.zip') -Algorithm SHA256).Hash
     [IO.File]::WriteAllText($Mock,$mocked,[Text.UTF8Encoding]::new($false))
-    $exec=@(& pwsh -NoProfile -File $Mock -Mode Install -PayloadDir $Payload -AppRoot $App -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name))
+    $prior=$ErrorActionPreference
+    try{
+        $ErrorActionPreference='Continue'
+        $bad=(& pwsh -NoProfile -File $Mock -Mode Install -PayloadDir $Payload -AppRoot $App -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -ExpectedBrokerSHA256 ('0'*64) -ExpectedSupervisorSHA256 $supervisorHash -ExpectedBackendZipSHA256 $backendHash 2>&1 | Out-String)
+        $badExit=$LASTEXITCODE
+    }finally{$ErrorActionPreference=$prior}
+    if($badExit -eq 0 -or $bad -notmatch 'SENSOR_RESOURCE_SHA256_MISMATCH' -or (Test-Path -LiteralPath $Log) -or (Test-Path -LiteralPath $Result)){
+        throw 'R85 RESOURCE_HASH_MISMATCH_NOT_REFUSED_BEFORE_WRITE'
+    }
+    $exec=@(& pwsh -NoProfile -File $Mock -Mode Install -PayloadDir $Payload -AppRoot $App -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -ExpectedBrokerSHA256 $brokerHash -ExpectedSupervisorSHA256 $supervisorHash -ExpectedBackendZipSHA256 $backendHash)
     if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $Result)){throw 'R85 MOCK HOST SENSOR HELPER FAILED'}
     $receipt=Get-Content -LiteralPath $Result -Raw|ConvertFrom-Json
     if($receipt.Status -cne 'DEGRADED' -or
@@ -95,6 +108,7 @@ try {
     $files=@(Get-ChildItem -LiteralPath $Base -Recurse -File)
     $allowed=@(
       'payload\TaskbarMonitorSensorBroker.exe','payload\TaskbarMonitorSensorSupervisor.exe',
+      'payload\LibreHardwareMonitor.zip',
       'local_app\SensorBackend\LibreHardwareMonitor-0.9.6\LibreHardwareMonitorLib.dll',
       'local_app\Logs\sensor_install_result.json','local_app\Logs\sensor_install.log',
       'helper_mocked_pawnio_discovery.ps1')

@@ -261,6 +261,11 @@ internal static partial class SetupProgram
         if(!Regex.IsMatch(pipeName,@"^tbme_sensor_request_[a-f0-9]{32}$") ||
            !Regex.IsMatch(nonce,@"^[a-f0-9]{32}$"))
             throw new InvalidDataException("Elevated sensor IPC identifiers are invalid.");
+        string brokerHash=Sha256Resource("Payload.TaskbarMonitorSensorBroker.exe");
+        string supervisorHash=Sha256Resource("Payload.TaskbarMonitorSensorSupervisor.exe");
+        string backendHash=Sha256Resource("Payload.LibreHardwareMonitor.zip");
+        foreach(string hash in new[]{brokerHash,supervisorHash,backendHash})
+            if(!Regex.IsMatch(hash,@"^[0-9A-F]{64}$"))throw new InvalidDataException("PE sensor resource hash invalid.");
         string packed;
         using(Stream source=Resource("Payload.TBME_Setup_Elevated_Helper.ps1"))
         {
@@ -290,11 +295,18 @@ internal static partial class SetupProgram
             "function readl([IO.Stream]$s,[int]$max){$buf=[IO.MemoryStream]::new();try{for($i=0;$i -le $max;$i++){$v=$s.ReadByte();if($v -lt 0){throw 'IPC_EOF'};if($v -eq 10){return [Text.Encoding]::UTF8.GetString($buf.ToArray())};if($i -eq $max){throw 'IPC_LIMIT'};$buf.WriteByte([byte]$v)}}finally{$buf.Dispose()}}\n"+
             "$pipe=[IO.Pipes.NamedPipeClientStream]::new('.','"+pipeName+"',[IO.Pipes.PipeDirection]::InOut)\n"+
             "try{$pipe.Connect(30000);$hello=[Text.Encoding]::UTF8.GetBytes('HELLO|"+nonce+"'+[char]10);$pipe.Write($hello,0,$hello.Length);$pipe.Flush();$wire=readl $pipe 30000;$fields=$wire.Split('|');if($fields.Length -ne 4){throw 'IPC_FIELDS'};$mode=$fields[0];if($mode -cne 'Install' -and $mode -cne 'Uninstall'){throw 'IPC_MODE'};$p=d($fields[1]);$a=d($fields[2]);$u=d($fields[3]);if([string]::IsNullOrWhiteSpace($p) -or [string]::IsNullOrWhiteSpace($a) -or [string]::IsNullOrWhiteSpace($u)){throw 'IPC_EMPTY'};$ack=[Text.Encoding]::UTF8.GetBytes('ACK|"+nonce+"'+[char]10);$pipe.Write($ack,0,$ack.Length);$pipe.Flush()}finally{$pipe.Dispose()}\n"+
-            "& ([ScriptBlock]::Create($code)) -Mode $mode -PayloadDir $p -AppRoot $a -UserId $u\n";
+            "& ([ScriptBlock]::Create($code)) -Mode $mode -PayloadDir $p -AppRoot $a -UserId $u -ExpectedBrokerSHA256 '"+brokerHash+"' -ExpectedSupervisorSHA256 '"+supervisorHash+"' -ExpectedBackendZipSHA256 '"+backendHash+"'\n";
         string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        if(encoded.Length>30000)
+        if(encoded.Length<=30000)
+            return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
+        // Only immutable PE source, fixed syntax, strict random IDs and PE SHA256
+        // literals enter this fallback. All caller fields stay on the request pipe.
+        if(script.IndexOf('"')>=0 || script.IndexOf('\0')>=0)
+            throw new InvalidDataException("Unexpected quote or null in trusted IPC bootstrap.");
+        string fallback="-NoProfile -NonInteractive -WindowStyle Hidden -Command \"& { "+script+" }\"";
+        if(fallback.Length>30000)
             throw new InvalidDataException("Trusted IPC bootstrap exceeds safe Windows command-line limit.");
-        return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
+        return fallback;
     }
 
     static ProcessStartInfo BuildElevatedSensorProcessInfo(string pipeName,string nonce)
@@ -762,14 +774,8 @@ internal static partial class SetupProgram
         Directory.CreateDirectory(payload);
         Extract("Payload.TaskbarMonitorSensorBroker.exe",Path.Combine(payload,"TaskbarMonitorSensorBroker.exe"));
         Extract("Payload.TaskbarMonitorSensorSupervisor.exe",Path.Combine(payload,"TaskbarMonitorSensorSupervisor.exe"));
-        // The official PawnIO binary is separately licensed. Public OSS Setup never embeds it.
-        // A previously installed PawnIO 2.2.0 may be reused; otherwise the sensor helper degrades
-        // safely and offers upstream manual installation, without silent driver downloads.
-        using(Stream pawn=Resource("Payload.PawnIO_setup.exe")){
-            if(pawn!=null && pawn.Length>0)
-                Extract("Payload.PawnIO_setup.exe",Path.Combine(payload,"PawnIO_setup.exe"));
-        }
-        Extract("Payload.TBME_Setup_Elevated_Helper.ps1",Path.Combine(payload,"TBME_Setup_Elevated_Helper.ps1"));
+        // Public OSS Setup never stages a proprietary driver or mutable helper.
+        Extract("Payload.LibreHardwareMonitor.zip",Path.Combine(payload,"LibreHardwareMonitor.zip"));
         return payload;
     }
 
