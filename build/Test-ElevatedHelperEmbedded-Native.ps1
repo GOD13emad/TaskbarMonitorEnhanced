@@ -385,5 +385,3 @@ try{
  }
 }finally{[IO.Directory]::Delete($bench,$true)}
 'TBME_PINNED_RESOURCE_RUNTIME_CONTRACT_PASS Cases=3 NO_UAC_OR_OWNER_MUTATION'
-
-
