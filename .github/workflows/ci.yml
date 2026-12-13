@@ -792,3 +792,70 @@ jobs:
           name: r300-disposable-fresh-install
           if-no-files-found: error
           path: artifacts/R300_HOSTED_FRESH_INSTALL_RECEIPT.json
+
+  # R337/R351: exact PE durable cold recovery, separate fresh VM.
+  # No interactive UAC, owner install or actual scheduled-task execution.
+  r351-disposable-durable-task-recovery:
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact candidate merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Consume manifest-pinned original Setup
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: build-evidence
+          path: .
+      - name: Verify hosted identity and exact original PE
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -cne 'true' -or
+             $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+             $env:RUNNER_OS -cne 'Windows' -or
+             $env:GITHUB_REPOSITORY -cne 'GOD13emad/TaskbarMonitorEnhanced' -or
+             $env:GITHUB_EVENT_NAME -cne 'pull_request' -or
+             $env:GITHUB_BASE_REF -cne 'main' -or
+             (git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA){
+            throw 'R351_HOSTED_EXACT_PR_ADMISSION'
+          }
+          $manifest=Get-Content ./artifacts/BUILD_MANIFEST.json -Raw|ConvertFrom-Json
+          $name='TaskbarMonitorEnhanced_Setup_1.7.10.exe'
+          $file=Join-Path './build/_out/Setup' $name
+          $rows=@($manifest.Outputs|Where-Object Name -eq $name)
+          if($manifest.Version -cne '1.7.10' -or $rows.Count -ne 1 -or
+             (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -cne $rows[0].SHA256 -or
+             (Get-Item -LiteralPath $file).Length -ne $rows[0].Bytes){
+            throw 'R351_EXACT_DEPENDENCY_PE_MISMATCH'
+          }
+      - name: R337 first-install cold recovery without an original task
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $native=Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          & $native -NoProfile -NonInteractive -File ./build/Test-R337-FirstInstallColdOrphan-Native.ps1 -HostLabel A -Variant candidate -ProductRoot . -SetupPath ./build/_out/Setup/TaskbarMonitorEnhanced_Setup_1.7.10.exe
+          if($LASTEXITCODE -ne 0){throw 'R337_EXACT_COLD_RECOVERY_FAILED'}
+      - name: R351 restore prior disabled Scheduler XML and pinned protected files
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $native=Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          & $native -NoProfile -NonInteractive -File ./build/Test-R351-DurableTaskReplay-Native.ps1 -SourceRoot . -SetupPath ./build/_out/Setup/TaskbarMonitorEnhanced_Setup_1.7.10.exe
+          if($LASTEXITCODE -ne 0){throw 'R351_EXACT_DURABLE_TASK_REPLAY_FAILED'}
+      - name: Preserve bounded cold-recovery receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: r351-disposable-durable-task-recovery
+          path: |
+            ${{ runner.temp }}/R337_*/R337_FIRST_INSTALL_COLD_RECOVERY.json
+            ${{ runner.temp }}/R351-durable-*/R351_DURABLE_TASK_REPLAY.json
+          if-no-files-found: warn
+          retention-days: 7
