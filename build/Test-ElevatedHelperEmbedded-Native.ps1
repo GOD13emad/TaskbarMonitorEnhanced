@@ -84,7 +84,27 @@ $reader=[IO.StreamReader]::new($zip,[Text.Encoding]::UTF8)
 try{$roundtrip=$reader.ReadToEnd()}finally{
   $reader.Dispose();$zip.Dispose();$memory.Dispose()
 }
-if($roundtrip -cne $original){throw 'TBME_SENSOR_IPC_PE_RESOURCE_NOT_EXACT'}
+# R335 preserves executable tokens while removing only trusted comment/blank lines
+# and outer whitespace. Never accept arbitrary code supplied over request IPC.
+$compactor=$type.GetMethod('CompactTrustedHelperSource',$flags,$null,[Type[]]@([string]),$null)
+if(-not $compactor){throw 'TBME_TRUSTED_COMPACTOR_MISSING'}
+$expectedCompact=[string]$compactor.Invoke($null,[object[]]@($original))
+if($roundtrip -cne $expectedCompact){throw 'TBME_SENSOR_IPC_PE_RESOURCE_COMPACTION_MISMATCH'}
+$originalTokens=$null;$originalErrors=$null
+$compactTokens=$null;$compactErrors=$null
+[void][Management.Automation.Language.Parser]::ParseInput($original,[ref]$originalTokens,[ref]$originalErrors)
+[void][Management.Automation.Language.Parser]::ParseInput($roundtrip,[ref]$compactTokens,[ref]$compactErrors)
+if(@($originalErrors|Where-Object {$_}).Count -or @($compactErrors|Where-Object {$_}).Count){
+    throw 'TBME_SENSOR_IPC_TRUSTED_SOURCE_PARSE_FAILURE'
+}
+$before=@($originalTokens|Where-Object {$_.Kind -notin @('Comment','NewLine','EndOfInput')})
+$after=@($compactTokens|Where-Object {$_.Kind -notin @('Comment','NewLine','EndOfInput')})
+if($before.Count -ne $after.Count){throw 'TBME_SENSOR_IPC_COMPACTION_TOKEN_COUNT_CHANGED'}
+for($i=0;$i -lt $before.Count;$i++){
+    if($before[$i].Kind -ne $after[$i].Kind -or $before[$i].Text -cne $after[$i].Text){
+        throw ('TBME_SENSOR_IPC_COMPACTION_TOKEN_CHANGED_'+$i)
+    }
+}
 $checks++
 function CheckFrame([string]$mode,[string]$payload,[string]$root,[string]$user){
     $frame=[string]$frameBuilder.Invoke($null,[object[]]@($mode,$payload,$root,$user))
@@ -150,6 +170,13 @@ function RejectCommand([string]$badName,[string]$badNonce){
 }
 RejectCommand 'not-a-private-pipe' $nonce
 RejectCommand $pipeName 'unsafe;#'
+# R305 forward-port: verify the exact PE Helper admits identity and path before any log write.
+$entry='$validatedSensorSid=Assert-SensorPrivilegedBoundary $Mode $PayloadDir $AppRoot $UserId'
+$firstWrite='New-Item -ItemType Directory -Force -Path $LogsRoot'
+$entryAt=$roundtrip.IndexOf($entry,[StringComparison]::Ordinal)
+$writeAt=$roundtrip.IndexOf($firstWrite,[StringComparison]::Ordinal)
+if($entryAt -lt 0 -or $writeAt -lt 0 -or $entryAt -ge $writeAt){throw 'TBME_IPC_PRIVILEGED_PREWRITE_ORDER_INVALID'}
+$checks++
 # Real non-elevated OS PowerShell child using the EXACT production
 # compiled encoded bootstrap and PE resource; unresolvable fake Windows
 # principal must fail before ANY shared task/driver/process mutation.
@@ -160,7 +187,7 @@ if([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP) -or
    $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[0-9]{1,10}$') {
     throw 'TBME_SENSOR_IPC_DISPOSABLE_RUNNER_PROVENANCE_ABSENT'
 }
-function CheckRealNonElevatedChild([int]$padding) {
+function CheckRealNonElevatedChild([int]$padding,[string]$case='invalid-user') {
     $temp=[IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
     $fixture=Join-Path $temp (
        'tbme_ipc_no_uac_'+$env:GITHUB_RUN_ID+'_'+$env:GITHUB_RUN_ATTEMPT+'_'+
@@ -179,6 +206,14 @@ function CheckRealNonElevatedChild([int]$padding) {
         $marker=Join-Path $fixture 'INJECTION_MARKER.txt'
         $malicious="NoSuchAccount_"+[Guid]::NewGuid().ToString('N')+
           "'; [IO.File]::WriteAllText('"+$marker+"','BAD'); #"+('X'*$padding)
+        $expected='SENSOR_BOUNDARY_USER_ID_UNRESOLVABLE'
+        if($case -ceq 'foreign-sid'){
+            $malicious='S-1-5-21-111111111-222222222-333333333-1001'
+            $expected='SENSOR_BOUNDARY_ELEVATED_TOKEN_ACCOUNT_MISMATCH'
+        }elseif($case -ceq 'foreign-root'){
+            $malicious=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $expected='SENSOR_BOUNDARY_APP_ROOT_OUTSIDE_USER_PROFILE'
+        }
         $server=[IDisposable]$ctor.Invoke(
           [object[]]@([string]'Uninstall',[string]$fakePayload,[string]$fakeApp,
                       [string]$malicious))
@@ -208,17 +243,13 @@ function CheckRealNonElevatedChild([int]$padding) {
         }
         $errorText=$child.StandardError.ReadToEnd()
         $outputText=$child.StandardOutput.ReadToEnd()
-        $resultFile=Join-Path $fakeApp 'Logs\sensor_install_result.json'
-        if(-not [IO.File]::Exists($resultFile)){
-            throw ('TBME_SENSOR_IPC_NO_FAIL_CLOSED_RESULT: '+$errorText+' '+$outputText)
-        }
-        $state=Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
-        if($child.ExitCode -ne 0 -or
-           $state.Status -cne 'DEGRADED_OTHER_USER_SENSOR_LAYER_PRESERVED' -or
-           -not ([string]$state.Message).Contains('UNVERIFIED_MACHINEWIDE_SENSOR_OWNERSHIP_') -or
-           [IO.File]::Exists($marker)) {
-            throw ('TBME_SENSOR_IPC_REAL_HOSTILE_DATA_NOT_REJECTED: exit='+
-                   $child.ExitCode+' status='+$state.Status+' stderr='+$errorText)
+        # Rejection is now BEFORE even creating the caller's Logs directory.
+        if($child.ExitCode -eq 0 -or
+           -not $errorText.Contains($expected) -or
+           [IO.Directory]::Exists($fakeApp) -or
+           [IO.Directory]::Exists($fakePayload) -or [IO.File]::Exists($marker)) {
+            throw ('TBME_SENSOR_IPC_REAL_PREWRITE_REFUSAL_FAILED: exit='+
+                   $child.ExitCode+' case='+$case+' stderr='+$errorText+' '+$outputText)
         }
         $script:checks++
     }finally {
@@ -237,4 +268,6 @@ function CheckRealNonElevatedChild([int]$padding) {
 }
 CheckRealNonElevatedChild 0
 CheckRealNonElevatedChild 3072
+CheckRealNonElevatedChild 0 'foreign-sid'
+CheckRealNonElevatedChild 0 'foreign-root'
 'TBME_SENSOR_IPC_NO_CALLER_COMMAND_SOURCE_PASS Cases='+$checks+' NO_UAC_OR_OWNER_MUTATION'

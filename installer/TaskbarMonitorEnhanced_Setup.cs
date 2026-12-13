@@ -210,6 +210,52 @@ internal static partial class SetupProgram
         }
     }
 
+    // R335: only compact trusted code OUTSIDE its exact native Add-Type
+    // here-string. Preserve every byte/line inside the C# literal so the
+    // unchanged OS-PowerShell helper retains syntactically valid source.
+    // No caller-controlled text is interpolated into this trusted resource.
+    static string CompactTrustedHelperSource(string source)
+    {
+        if(String.IsNullOrWhiteSpace(source))
+            throw new InvalidDataException("Trusted sensor helper source unavailable.");
+        const string nativeOpen="Add-Type -TypeDefinition @'";
+        int opened=0,closed=0;
+        bool inNative=false;
+        StringBuilder compact=new StringBuilder();
+        foreach(string raw in source.Replace("\r\n","\n").Split('\n'))
+        {
+            string line=raw.Trim();
+            if(inNative)
+            {
+                // PS 5.1 requires the closing delimiter at column zero.
+                compact.Append(raw).Append('\n');
+                if(String.Equals(raw,"'@",StringComparison.Ordinal))
+                {
+                    inNative=false;
+                    closed++;
+                }
+                continue;
+            }
+            if(line.Length==0 || line.StartsWith("#",StringComparison.Ordinal))continue;
+            if(line.EndsWith("@'",StringComparison.Ordinal) ||
+               line.EndsWith("@\"",StringComparison.Ordinal))
+            {
+                if(!String.Equals(line,nativeOpen,StringComparison.Ordinal) || opened!=0)
+                    throw new InvalidDataException("Unexpected trusted sensor helper here-string.");
+                opened++;
+                inNative=true;
+            }
+            if(String.Equals(line,"'@",StringComparison.Ordinal) ||
+               String.Equals(line,"\"@",StringComparison.Ordinal))
+                throw new InvalidDataException("Unexpected trusted sensor helper here-string terminator.");
+            if(line[line.Length-1]==(char)0x60)
+                throw new InvalidDataException("Trusted sensor helper cannot compact continuation lines.");
+            compact.Append(line).Append('\n');
+        }
+        if(inNative || opened!=closed || opened>1)
+            throw new InvalidDataException("Trusted native helper literal not balanced.");
+        return compact.ToString();
+    }
     static string BuildElevatedHelperCommand(string pipeName,string nonce)
     {
         if(!Regex.IsMatch(pipeName,@"^tbme_sensor_request_[a-f0-9]{32}$") ||
@@ -221,7 +267,7 @@ internal static partial class SetupProgram
             if(source==null)throw new InvalidDataException("PE-embedded sensor helper unavailable.");
             using(StreamReader reader=new StreamReader(source,Encoding.UTF8,true))
             {
-                string content=reader.ReadToEnd();
+                string content=CompactTrustedHelperSource(reader.ReadToEnd());
                 if(content.Length<1000 || content.Length>120000 || content.IndexOf('\0')>=0)
                     throw new InvalidDataException("Unexpected embedded sensor helper content.");
                 byte[] bytes=Encoding.UTF8.GetBytes(content);
