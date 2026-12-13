@@ -109,6 +109,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $winPS -PathType Leaf)) { throw 'Windows PowerShell Desktop missing' }
           & $winPS -NoProfile -NonInteractive -File ./build/Test-R326-RealPinnedMainLaunch-Native.ps1
           if ($LASTEXITCODE -ne 0) { throw 'R326 pinned Main CreateProcess regression failed' }
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-PinnedUpdateLaunch-Native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'R327 pinned update CreateProcess regression failed' }
 
       # R298: this compiles the actual PE-embedded cleanup source, then
       # invokes the pin/delete primitive ONLY on a freshly created Temp fixture.

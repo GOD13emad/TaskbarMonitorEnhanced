@@ -27,6 +27,7 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 
 [assembly: AssemblyTitle("Taskbar Monitor Enhanced")]
@@ -1045,19 +1046,201 @@ namespace TaskbarMonitorEnhanced
             if(File.Exists(path))File.Delete(path);File.Move(partial,path);Log.Write("INFO","UPDATE_DOWNLOAD_VERIFIED version="+info.Version+" sha256="+actual+" path="+path);return path;
         }
 
+        // Reuse R321/R326 native ancestor handles with no delete sharing.
+        // Hold them together with the verified file stream through CreateProcess.
+        sealed class UpdateLaunchDirectoryPins : IDisposable
+        {
+            const uint ReadAttributes=0x80, ShareReadWrite=3, OpenExisting=3;
+            const uint BackupSemantics=0x02000000, OpenReparsePoint=0x00200000;
+            const uint DirectoryAttribute=0x10, ReparseAttribute=0x400;
+            [StructLayout(LayoutKind.Sequential)]
+            struct FileAttributeTagInfo { public uint Attributes; public uint ReparseTag; }
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, EntryPoint="CreateFileW", SetLastError=true)]
+            static extern SafeFileHandle CreateDirectoryHandle(string path,uint access,uint share,
+                IntPtr security,uint creation,uint flags,IntPtr templateFile);
+            [DllImport("kernel32.dll", EntryPoint="GetFileInformationByHandleEx", SetLastError=true)]
+            static extern bool GetAttributeTag(SafeFileHandle handle,int infoClass,
+                out FileAttributeTagInfo info,uint size);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, EntryPoint="GetFinalPathNameByHandleW", SetLastError=true)]
+            static extern uint GetFinalPath(SafeFileHandle handle,StringBuilder text,uint size,uint flags);
+            readonly List<SafeFileHandle> handles=new List<SafeFileHandle>();
+
+            public UpdateLaunchDirectoryPins(string executable)
+            {
+                if(String.IsNullOrWhiteSpace(executable) || !Path.IsPathRooted(executable))
+                    throw new InvalidDataException("Pinned update ancestry requires an absolute executable.");
+                string path=Path.GetFullPath(executable);
+                if(!Regex.IsMatch(path,@"^[A-Za-z]:\\") || path.StartsWith(@"\\",StringComparison.Ordinal))
+                    throw new InvalidDataException("Pinned update ancestry rejects remote or device roots.");
+                List<string> ancestors=new List<string>();
+                string cursor=Path.GetDirectoryName(path);
+                while(!String.IsNullOrWhiteSpace(cursor))
+                {
+                    ancestors.Add(cursor);
+                    string parent=Path.GetDirectoryName(cursor);
+                    if(String.IsNullOrWhiteSpace(parent) || String.Equals(cursor,parent,StringComparison.OrdinalIgnoreCase))
+                        break;
+                    cursor=parent;
+                }
+                if(ancestors.Count<1 || ancestors.Count>64)
+                    throw new InvalidDataException("Pinned update ancestor depth is invalid.");
+                ancestors.Reverse();
+                try{
+                    foreach(string ancestor in ancestors)PinDirectory(ancestor);
+                }catch{Dispose();throw;}
+            }
+
+            void PinDirectory(string expected)
+            {
+                SafeFileHandle h=CreateDirectoryHandle(expected,ReadAttributes,ShareReadWrite,
+                    IntPtr.Zero,OpenExisting,BackupSemantics|OpenReparsePoint,IntPtr.Zero);
+                if(h==null || h.IsInvalid)
+                {
+                    int error=Marshal.GetLastWin32Error();
+                    if(h!=null)h.Dispose();
+                    throw new IOException("Pinned update ancestor open failed: "+error);
+                }
+                try
+                {
+                    FileAttributeTagInfo tag;
+                    if(!GetAttributeTag(h,9,out tag,(uint)Marshal.SizeOf(typeof(FileAttributeTagInfo))))
+                        throw new IOException("Pinned update ancestor tag query failed: "+Marshal.GetLastWin32Error());
+                    if((tag.Attributes&DirectoryAttribute)==0 || (tag.Attributes&ReparseAttribute)!=0)
+                        throw new IOException("Pinned update ancestor is not a directory or is a reparse point.");
+                    StringBuilder name=new StringBuilder(4096);
+                    uint n=GetFinalPath(h,name,(uint)name.Capacity,0);
+                    if(n==0 || n>=name.Capacity)
+                        throw new IOException("Pinned update ancestor final-name query failed.");
+                    string actual=name.ToString();
+                    if(!actual.StartsWith(@"\\?\",StringComparison.Ordinal))
+                        throw new IOException("Pinned update ancestor has no canonical drive identity.");
+                    actual=actual.Substring(4).TrimEnd(Path.DirectorySeparatorChar);
+                    string wanted=Path.GetFullPath(expected).TrimEnd(Path.DirectorySeparatorChar);
+                    if(!String.Equals(actual,wanted,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Pinned update ancestor has a redirected native identity.");
+                    handles.Add(h);
+                }
+                catch{h.Dispose();throw;}
+            }
+
+            internal static void AssertFileIdentity(FileStream stream,string expected)
+            {
+                if(stream==null || !stream.CanRead)throw new InvalidDataException("Pinned update file stream unavailable.");
+                FileAttributeTagInfo tag;
+                if(!GetAttributeTag(stream.SafeFileHandle,9,out tag,(uint)Marshal.SizeOf(typeof(FileAttributeTagInfo))))
+                    throw new IOException("Pinned update file tag query failed.");
+                if((tag.Attributes&(DirectoryAttribute|ReparseAttribute))!=0)
+                    throw new InvalidDataException("Pinned update handle is not an ordinary file.");
+                StringBuilder name=new StringBuilder(4096);
+                uint n=GetFinalPath(stream.SafeFileHandle,name,(uint)name.Capacity,0);
+                if(n==0 || n>=name.Capacity)
+                    throw new IOException("Pinned update file final-name query failed.");
+                string actual=name.ToString();
+                if(!actual.StartsWith(@"\\?\",StringComparison.Ordinal) ||
+                   !String.Equals(actual.Substring(4),Path.GetFullPath(expected),StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Pinned update file has a redirected native identity.");
+            }
+
+            public void Dispose()
+            {
+                for(int i=handles.Count-1;i>=0;i--)handles[i].Dispose();
+                handles.Clear();
+            }
+        }
+
+
+        static UpdateLaunchDirectoryPins PinUpdateLaunchAncestors(string executable)
+        {
+            return new UpdateLaunchDirectoryPins(executable);
+        }
+
+        static string ResolveUpdateInstallerPath(string candidate,string expectedRoot)
+        {
+            if(String.IsNullOrWhiteSpace(candidate) || String.IsNullOrWhiteSpace(expectedRoot) ||
+               !Path.IsPathRooted(candidate) || !Path.IsPathRooted(expectedRoot))
+                throw new InvalidDataException("Update installer identity is incomplete.");
+            string root=Path.GetFullPath(expectedRoot).TrimEnd(Path.DirectorySeparatorChar);
+            string path=Path.GetFullPath(candidate);
+            if(!Regex.IsMatch(root,@"^[A-Za-z]:\\") ||
+               !String.Equals(Path.GetDirectoryName(path),root,StringComparison.OrdinalIgnoreCase) ||
+               !Regex.IsMatch(Path.GetFileName(path),@"^TaskbarMonitorEnhanced_Setup_[0-9]+\.[0-9]+\.[0-9]+\.exe$",RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Update installer path or asset name is not canonical.");
+            return path;
+        }
+
+        static FileStream OpenPinnedInstallerBytes(string path,string expectedDigest,out string actual)
+        {
+            actual="";
+            if(!IsStrictSha256Digest(expectedDigest))
+                throw new InvalidDataException("Expected installer digest is invalid.");
+            FileAttributes attrs=File.GetAttributes(path);
+            if((attrs&(FileAttributes.ReparsePoint|FileAttributes.Directory))!=0)
+                throw new InvalidDataException("Verified installer is linked or not a file.");
+            string expected=expectedDigest.Trim().Substring(7).ToUpperInvariant();
+            FileStream pinned=null;
+            try
+            {
+                pinned=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+                UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
+                if(pinned.Length<1 || pinned.Length>134217728)
+                    throw new InvalidDataException("Verified installer size is outside allowed bounds.");
+                using(SHA256 sha=SHA256.Create())
+                {
+                    byte[] hash=sha.ComputeHash(pinned);
+                    StringBuilder hex=new StringBuilder();
+                    foreach(byte item in hash)hex.Append(item.ToString("X2",CultureInfo.InvariantCulture));
+                    actual=hex.ToString();
+                }
+                if(!String.Equals(expected,actual,StringComparison.Ordinal))
+                    throw new InvalidDataException("Installer changed after verification.");
+                pinned.Position=0;
+                return pinned;
+            }
+            catch{if(pinned!=null)pinned.Dispose();throw;}
+        }
+
+        static FileStream OpenPinnedVerifiedUpdateForLaunch(string candidate,string expectedRoot,string expectedDigest)
+        {
+            string path=ResolveUpdateInstallerPath(candidate,expectedRoot);
+            string actual;
+            FileStream pinned=OpenPinnedInstallerBytes(path,expectedDigest,out actual);
+            if(pinned.Length<1024){pinned.Dispose();throw new InvalidDataException("Update executable is too small.");}
+            return pinned;
+        }
+
+        static ProcessStartInfo BuildPinnedUpdateProcessInfo(FileStream pinned,string expectedRoot)
+        {
+            if(pinned==null || !pinned.CanRead)throw new InvalidDataException("Verified update stream unavailable.");
+            string path=ResolveUpdateInstallerPath(pinned.Name,expectedRoot);
+            UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
+            ProcessStartInfo psi=new ProcessStartInfo();
+            psi.FileName=path;
+            psi.Arguments=String.Empty;
+            psi.WorkingDirectory=Environment.SystemDirectory;
+            psi.UseShellExecute=false;
+            psi.ErrorDialog=false;
+            return psi;
+        }
+
         internal static string VerifyInstallerBeforeLaunch(string path,string expectedDigest)
         {
-            if(String.IsNullOrWhiteSpace(path)||!File.Exists(path))throw new FileNotFoundException("Verified update installer not found.",path);
-            if(!IsStrictSha256Digest(expectedDigest))throw new InvalidDataException("Expected installer digest is invalid.");
-            FileAttributes attrs=File.GetAttributes(path);if((attrs&FileAttributes.ReparsePoint)!=0)throw new InvalidDataException("Verified update installer path is a reparse point.");
-            string expected=expectedDigest.Substring(expectedDigest.IndexOf(':')+1).Trim().ToUpperInvariant();
-            string actual=Sha256File(path);if(!String.Equals(expected,actual,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Installer changed after verification.");
-            return actual;
+            if(String.IsNullOrWhiteSpace(path)||!File.Exists(path))
+                throw new FileNotFoundException("Verified update installer not found.",path);
+            string actual;
+            using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(path))
+            using(FileStream pinned=OpenPinnedInstallerBytes(path,expectedDigest,out actual))
+                return actual;
         }
         public static void StartInstaller(string path,string expectedDigest)
         {
-            string actual=VerifyInstallerBeforeLaunch(path,expectedDigest);
-            ProcessStartInfo psi=new ProcessStartInfo();psi.FileName=path;psi.UseShellExecute=true;Process p=Process.Start(psi);if(p==null)throw new InvalidOperationException("Windows did not start the update installer.");Log.Write("INFO","UPDATE_INSTALLER_STARTED reverifiedSha256="+actual+" path="+path);
+            string candidate=ResolveUpdateInstallerPath(path,AppPaths.Updates);
+            using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(candidate))
+            using(FileStream pinned=OpenPinnedVerifiedUpdateForLaunch(candidate,AppPaths.Updates,expectedDigest))
+            using(Process child=Process.Start(BuildPinnedUpdateProcessInfo(pinned,AppPaths.Updates)))
+            {
+                if(child==null)throw new InvalidOperationException("Windows did not start the verified update installer.");
+                Log.Write("INFO","UPDATE_INSTALLER_STARTED pinnedSha256="+expectedDigest.Trim().Substring(7).ToUpperInvariant()+" path="+candidate);
+            }
         }
     }
 
