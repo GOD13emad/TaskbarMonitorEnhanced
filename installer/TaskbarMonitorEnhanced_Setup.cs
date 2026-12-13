@@ -434,7 +434,7 @@ internal static partial class SetupProgram
             File.WriteAllText(Path.Combine(logRoot,"sensor_install_result.json"),json,Encoding.UTF8);
         }
 
-        public void Dispose() {stream.Dispose();try{connection.AsyncWaitHandle.Close();}catch{}}
+        public void Dispose() {stream.Dispose();}
     }
 
     // R335: only compact trusted code OUTSIDE its exact native Add-Type
