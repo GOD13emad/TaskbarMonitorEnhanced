@@ -42,6 +42,18 @@ $source=[IO.File]::ReadAllText($path)
 $at=$source.IndexOf('static SensorOutcome UpgradeExisting()', [StringComparison]::Ordinal)
 if($at -lt 0){throw 'RECOVERY_FENCE_ENTRYPOINT_MISSING'}
 $body=$source.Substring($at,[Math]::Min(900,$source.Length-$at))
+
+# The read-only guard must not perform an additional check-then-read on a
+# user-local state path. Only FileNotFoundException may bypass a missing file.
+$methodAt=$source.IndexOf('static void RefuseNewerInstalledVersionBeforeRecovery()', [StringComparison]::Ordinal)
+if($methodAt -lt 0){throw 'RECOVERY_FENCE_READ_GUARD_MISSING'}
+$methodBody=$source.Substring($methodAt,[Math]::Min(900,$source.Length-$methodAt))
+if($methodBody.Contains('File.Exists(UPath(')){throw 'RECOVERY_FENCE_STATE_CHECK_READ_RACE'}
+if($methodBody.IndexOf('catch(FileNotFoundException)',[StringComparison]::Ordinal) -lt 0 -or
+   $methodBody.IndexOf('CurrentInstalledVersion()', [StringComparison]::Ordinal) -lt 0){
+ throw 'RECOVERY_FENCE_INTERRUPTED_STATE_NOT_PROTECTED'
+}
+
 $before=$body.IndexOf('RefuseNewerInstalledVersionBeforeRecovery();',[StringComparison]::Ordinal)
 $after=$body.IndexOf('RecoverUpgradeStageIfAny();',[StringComparison]::Ordinal)
 if($before -lt 0 -or $after -le $before){throw 'RECOVERY_FENCE_NOT_BEFORE_JOURNAL_REPLAY'}

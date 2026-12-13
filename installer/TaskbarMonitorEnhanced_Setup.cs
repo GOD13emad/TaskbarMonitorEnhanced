@@ -1905,7 +1905,15 @@ internal static partial class SetupProgram
 
     static void RefuseNewerInstalledVersionBeforeRecovery()
     {
-        string stateVersion=File.Exists(UPath("install_state.json"))?CurrentInstalledVersion():null;
+        // The journal may temporarily remove install_state.json during atomic
+        // swap. Read once (no File.Exists/read race), skipping ONLY genuine
+        // absence; malformed, linked, or inaccessible state must fail closed.
+        string stateVersion=null;
+        try { stateVersion=CurrentInstalledVersion(); }
+        catch(FileNotFoundException)
+        {
+            stateVersion=null;
+        }
         string registryVersion=null;
         using(RegistryKey key=Registry.CurrentUser.OpenSubKey(UninstallKey,false))
         {
