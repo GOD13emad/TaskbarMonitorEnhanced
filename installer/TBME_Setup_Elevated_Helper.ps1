@@ -238,9 +238,11 @@ $RollbackPerformed=$false
 $RollbackSucceeded=$false
 $PreviousSensorLayerPresent=$false
 $ActiveArchitecture='R21_PROCESS_ISOLATED'
-$RollbackRoot=Join-Path $PayloadDir '_sensor_rollback'
+$RollbackRoot=Join-Path ([IO.Path]::GetDirectoryName($BrokerRoot)) '.tbme-sensor-rollback'
 $RollbackBrokerRoot=Join-Path $RollbackRoot 'SensorBroker'
 $RollbackTaskXml=Join-Path $RollbackRoot 'task.xml'
+$script:RollbackInventory=''
+$script:RollbackCreated=$false
 
 function Write-Log([string]$Message){
     $line=(Get-Date).ToString('o')+' '+$Message
@@ -291,14 +293,134 @@ function Get-PawnIOVersion {
     return ''
 }
 
+function Assert-SensorJournalTrustedAcl([string]$Path,[bool]$RequireProtected){
+    Assert-SensorBoundaryNoReparse $Path
+    $acl=Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $owner=([Security.Principal.NTAccount]::new([string]$acl.Owner)).Translate(
+        [Security.Principal.SecurityIdentifier]).Value
+    $trusted=@('S-1-5-18','S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if($trusted -cnotcontains $owner){throw 'SENSOR_JOURNAL_UNTRUSTED_OWNER'}
+    if($RequireProtected -and -not $acl.AreAccessRulesProtected){
+        throw 'SENSOR_JOURNAL_UNPROTECTED_DACL'
+    }
+    # R344-F03: FileSystemRights.Modify includes ReadAndExecute.
+    # Bitwise testing the composite Modify value wrongly treated benign
+    # BUILTIN Users ReadAndExecute as a write ACE. Check only mutation
+    # capabilities; never loosen the trusted owner or SID allowlist.
+    $write=[Security.AccessControl.FileSystemRights]::Write -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+    foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){continue}
+        if($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly){continue}
+        if(($trusted -cnotcontains [string]$rule.IdentityReference.Value) -and
+           ($rule.FileSystemRights -band $write)){
+            throw 'SENSOR_JOURNAL_UNTRUSTED_WRITE_ACE'
+        }
+    }
+}
+
+# R308 protected journal root and verified inventory are not caller-controlled.
+function Get-ProtectedSensorTreeInventory([string]$Root,[bool]$MustBeProtected){
+    Assert-SensorJournalTrustedAcl $Root $MustBeProtected
+    $prefix=[IO.Path]::GetFullPath($Root).TrimEnd('\')+'\'
+    $pending=[Collections.Generic.List[string]]::new()
+    $rows=[Collections.Generic.List[string]]::new()
+    $pending.Add($Root)
+    [long]$total=0
+    while($pending.Count -gt 0){
+        $folder=$pending[$pending.Count-1]
+        $pending.RemoveAt($pending.Count-1)
+        foreach($member in [IO.Directory]::GetFileSystemEntries($folder)){
+            $full=[IO.Path]::GetFullPath($member)
+            if(-not $full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){
+                throw 'SENSOR_ROLLBACK_TREE_ESCAPED_ROOT'
+            }
+            Assert-SensorJournalTrustedAcl $full $false
+            $relative=$full.Substring($prefix.Length)
+            $attrs=[IO.File]::GetAttributes($full)
+            if(($attrs -band [IO.FileAttributes]::Directory) -ne 0){
+                $rows.Add('D|'+$relative)
+                $pending.Add($full)
+            }else{
+                $file=[IO.FileInfo]::new($full)
+                if($file.Length -gt 16777216){throw 'SENSOR_ROLLBACK_LEAF_OVERSIZE'}
+                $total+=$file.Length
+                if($total -gt 67108864){throw 'SENSOR_ROLLBACK_TREE_OVERSIZE'}
+                $digest=(Get-FileHash -LiteralPath $full -Algorithm SHA256 -ErrorAction Stop).Hash
+                $rows.Add('F|'+$relative+'|'+$file.Length+'|'+$digest)
+            }
+            if($rows.Count -gt 128){throw 'SENSOR_ROLLBACK_MEMBER_LIMIT'}
+        }
+    }
+    if($rows.Count -eq 0){return 'EMPTY_PROTECTED_SNAPSHOT'}
+    return (@($rows | Sort-Object -CaseSensitive) -join [string][char]10)
+}
+function New-ProtectedSensorRollback {
+    $parent=[IO.Path]::GetDirectoryName($RollbackRoot)
+    $pf=[Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if(-not [string]::Equals([IO.Path]::GetFullPath($parent),
+            [IO.Path]::Combine($pf,'TaskbarMonitorEnhanced'),
+            [StringComparison]::OrdinalIgnoreCase)){
+        throw 'SENSOR_ROLLBACK_PARENT_NOT_FIXED_PROGRAMFILES'
+    }
+    Assert-SensorJournalTrustedAcl $pf $false
+    Assert-SensorBoundaryNoReparse $parent
+    if(-not [IO.Directory]::Exists($parent)){
+        [void][IO.Directory]::CreateDirectory($parent)
+    }
+    Assert-SensorJournalTrustedAcl $parent $false
+    if(Test-Path -LiteralPath $RollbackRoot){
+        throw 'SENSOR_ROLLBACK_EXISTING_PROTECTED_JOURNAL_REFUSED'
+    }
+    $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($admins)
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach($sid in @($admins,$system)){
+        $ace=[Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,[Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow)
+        [void]$acl.AddAccessRule($ace)
+    }
+    [void][IO.Directory]::CreateDirectory($RollbackRoot,$acl)
+    Assert-SensorJournalTrustedAcl $RollbackRoot $true
+    if([IO.Directory]::GetFileSystemEntries($RollbackRoot).Length -ne 0){
+        throw 'SENSOR_ROLLBACK_NEW_ROOT_NOT_EMPTY'
+    }
+    $script:RollbackCreated=$true
+}
+function Assert-ProtectedSensorRollback {
+    if(-not $script:RollbackCreated -or
+       [string]::IsNullOrWhiteSpace([string]$script:RollbackInventory)){
+        throw 'SENSOR_ROLLBACK_NOT_PREPARED'
+    }
+    $actual=Get-ProtectedSensorTreeInventory $RollbackRoot $true
+    if($actual -cne $script:RollbackInventory){
+        throw 'SENSOR_ROLLBACK_PROTECTED_SNAPSHOT_CHANGED'
+    }
+}
+function Clear-ProtectedSensorRollback {
+    Assert-ProtectedSensorRollback
+    Remove-Item -LiteralPath $RollbackRoot -Recurse -Force -ErrorAction Stop
+    if(Test-Path -LiteralPath $RollbackRoot){throw 'SENSOR_ROLLBACK_CLEANUP_INCOMPLETE'}
+    $script:RollbackCreated=$false
+}
+
 function Capture-PreviousSensorLayer {
     try{
-        Remove-Item -LiteralPath $RollbackRoot -Recurse -Force -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory -Force -Path $RollbackRoot|Out-Null
+        New-ProtectedSensorRollback
 
         if(Test-Path -LiteralPath $BrokerRoot){
+            $null=Get-ProtectedSensorTreeInventory $BrokerRoot $false
             $script:PreviousSensorLayerPresent=$true
-            Copy-Item -LiteralPath $BrokerRoot -Destination $RollbackBrokerRoot -Recurse -Force
+            Copy-Item -LiteralPath $BrokerRoot -Destination $RollbackBrokerRoot -Recurse -Force -ErrorAction Stop
         }
 
         Import-Module ScheduledTasks
@@ -307,7 +429,8 @@ function Capture-PreviousSensorLayer {
             $script:PreviousSensorLayerPresent=$true
             Export-ScheduledTask -TaskName $TaskName | Set-Content -LiteralPath $RollbackTaskXml -Encoding Unicode
         }
-        Write-Log ("ROLLBACK_CAPTURE_PASS previous="+$PreviousSensorLayerPresent)
+        $script:RollbackInventory=Get-ProtectedSensorTreeInventory $RollbackRoot $true
+        Write-Log ("ROLLBACK_CAPTURE_PASS protected-journal previous="+$PreviousSensorLayerPresent)
         return $true
     }catch{
         Write-Log ('ROLLBACK_CAPTURE_FAIL '+$_.Exception.ToString())
@@ -320,16 +443,23 @@ function Restore-PreviousSensorLayer([string]$Reason){
     $script:RollbackSucceeded=$false
     try{
         Write-Log ("ROLLBACK_BEGIN reason="+$Reason+" previous="+$PreviousSensorLayerPresent)
+        Assert-ProtectedSensorRollback
         Get-Process TaskbarMonitorSensorSupervisor,TaskbarMonitorSensorBroker -ErrorAction SilentlyContinue |
             Stop-Process -Force -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
-        Remove-Item -LiteralPath $BrokerRoot -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState -Force -ErrorAction SilentlyContinue
+        if(Test-Path -LiteralPath $BrokerRoot){
+            $null=Get-ProtectedSensorTreeInventory $BrokerRoot $false
+            Remove-Item -LiteralPath $BrokerRoot -Recurse -Force -ErrorAction Stop
+        }
+        # User-owned telemetry leaves are never deleted by an elevated Helper.
 
         if(Test-Path -LiteralPath $RollbackBrokerRoot){
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BrokerRoot)|Out-Null
             Copy-Item -LiteralPath $RollbackBrokerRoot -Destination $BrokerRoot -Recurse -Force
+            $got=Get-ProtectedSensorTreeInventory $BrokerRoot $false
+            $prior=Get-ProtectedSensorTreeInventory $RollbackBrokerRoot $false
+            if($got -cne $prior){throw 'SENSOR_ROLLBACK_RESTORED_TREE_SHA_MISMATCH'}
         }
 
         if(Test-Path -LiteralPath $RollbackTaskXml){
@@ -401,7 +531,16 @@ try{
 # R264-SENSOR-GUARD-BOUNDARY-END
 
 if($Mode -eq 'Uninstall'){
+    if(Test-Path -LiteralPath $RollbackRoot){
+        Write-Result 'UNINSTALL_WARNING' 'Protected sensor rollback recovery remains pending; uninstall refused.' 'NOT_APPLICABLE' $null $false $false $false
+        exit 33
+    }
     try{
+        $pf=[Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+        Assert-SensorJournalTrustedAcl $pf $false
+        $productParent=[IO.Path]::GetDirectoryName($BrokerRoot)
+        if(Test-Path -LiteralPath $productParent){Assert-SensorJournalTrustedAcl $productParent $false}
+        if(Test-Path -LiteralPath $BrokerRoot){$null=Get-ProtectedSensorTreeInventory $BrokerRoot $false}
         Get-Process TaskbarMonitorSensorSupervisor,TaskbarMonitorSensorBroker -ErrorAction SilentlyContinue |
             Stop-Process -Force -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -479,9 +618,11 @@ try{
     if($remaining.Count -gt 0){
         throw ('SENSOR_PROCESS_DRAIN_FAILED pids='+($remaining.Id -join ','))
     }
-    Remove-Item -LiteralPath $LiveJson,$GpuJson,$StorageJson,$SupervisorState -Force -ErrorAction SilentlyContinue
+    # User-owned telemetry leaves are never deleted by an elevated Helper.
 
     New-Item -ItemType Directory -Force -Path $BrokerRoot|Out-Null
+    Assert-SensorJournalTrustedAcl $BrokerRoot $false
+    $null=Get-ProtectedSensorTreeInventory $BrokerRoot $false
     Copy-VerifiedSensorResource $script:PinnedBroker (Join-Path $BrokerRoot 'TaskbarMonitorSensorBroker.exe')
     Copy-VerifiedSensorResource $script:PinnedSupervisor (Join-Path $BrokerRoot 'TaskbarMonitorSensorSupervisor.exe')
 
@@ -496,6 +637,7 @@ try{
     $Principal=New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel Highest
     $Settings=New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force|Out-Null
+    $script:SensorStartedUtc=[datetime]::UtcNow
     Start-ScheduledTask -TaskName $TaskName
     $taskInstalled=$true
     Write-Log 'SUPERVISOR_TASK_INSTALLED_AND_STARTED restartCount=3 restartInterval=PT1M multipleInstances=IgnoreNew'
@@ -532,6 +674,7 @@ if($taskInstalled -and -not$rebootRequired){
                     )
                     $SupervisorHealthy=(
                         $stateAge -ge 0 -and $stateAge -lt 15 -and
+                        $stateTs -ge $script:SensorStartedUtc -and
                         $version -eq '1.1.2+r21' -and
                         $supervisorVersion -eq '1.3.0+r33' -and
                         $JobContainmentHealthy -and
@@ -554,7 +697,7 @@ if($taskInstalled -and -not$rebootRequired){
                        [bool]$j.IsElevated -eq $true -and
                        -not[String]::IsNullOrWhiteSpace($sensorName) -and
                        $current -gt 0 -and $current -lt 130 -and
-                       $age -lt 15){
+                       $age -lt 15 -and $ts -ge $script:SensorStartedUtc){
                         $healthy=$true
                         $CpuDataAvailable=$true
                         $currentC=$current
@@ -577,6 +720,12 @@ if($taskInstalled -and -not$SupervisorHealthy -and -not$rebootRequired){
 
 if($RollbackPerformed){
     if($RollbackSucceeded){
+        try{Clear-ProtectedSensorRollback}catch{
+            $RollbackSucceeded=$false
+            Write-Log ('ROLLBACK_PROTECTED_CLEANUP_FAILED '+$_.Exception.Message)
+        }
+    }
+    if($RollbackSucceeded){
         Write-Log 'R21_INSTALL_DEGRADED_ROLLED_BACK'
         Write-Result 'DEGRADED_ROLLED_BACK' 'R21 protected sensor validation did not pass, so the previous protected sensor layer was restored automatically. The main application remains usable; use Repair protected sensors to retry R21 later.' $pawnStatus $pawnExit $false $false $false
     }else{
@@ -586,6 +735,13 @@ if($RollbackPerformed){
     exit 0
 }
 
+try{
+    Clear-ProtectedSensorRollback
+}catch{
+    Write-Log ('ROLLBACK_PROTECTED_CLEANUP_PENDING '+$_.Exception.Message)
+    Write-Result 'DEGRADED' 'Protected sensor rollback snapshot requires verified recovery; result was not promoted.' $pawnStatus $pawnExit $false $false $false
+    exit 0
+}
 if($SupervisorHealthy -and $healthy){
     Write-Log "R21_SENSOR_READY cpu=$currentC"
     Write-Result 'READY' 'R21 protected sensor supervisor is healthy across CPU, GPU and storage lanes; CPU temperature data is active.' $pawnStatus $pawnExit $false $taskInstalled $true
