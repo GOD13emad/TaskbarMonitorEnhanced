@@ -15,8 +15,10 @@ if(Test-Path -LiteralPath $Base){throw 'R85 UNSAFE FIXTURE REUSE'}
 if(!(Test-Path -LiteralPath $Helper -PathType Leaf)){throw 'R85 HELPER MISSING'}
 $source=Get-Content -LiteralPath $Helper -Raw
 $guardAt=$source.IndexOf('PAWNIO_UPSTREAM_EXTERNAL_INSTALL_REQUIRED',[StringComparison]::Ordinal)
-$captureAt=$source.IndexOf('if(-not(Capture-PreviousSensorLayer))',[StringComparison]::Ordinal)
-if($guardAt -lt 0 -or $captureAt -le $guardAt){throw 'R85 EARLY DEGRADED GUARD NOT BEFORE SENSOR MUTATION'}
+$installAt=$source.IndexOf('$BrokerPayload=Join-Path $PayloadDir',[StringComparison]::Ordinal)
+if($installAt -lt 0){throw 'R85 INSTALL SECTION NOT FOUND'}
+$captureAt=$source.IndexOf('if(-not(Capture-PreviousSensorLayer))',$installAt,[StringComparison]::Ordinal)
+if($guardAt -le $installAt -or $captureAt -le $guardAt){throw 'R85 INSTALL DEGRADED GUARD NOT BEFORE INSTALL SNAPSHOT'}
 $tok=$null;$errs=$null
 $ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tok,[ref]$errs)
 if($errs.Count -ne 0){throw 'R85 HELPER HAS PARSER ERRORS'}
@@ -65,6 +67,20 @@ function Assert-SensorPrivilegedBoundary(
 }
 '@
 $mocked=$mocked.Substring(0,$preNode.Extent.StartOffset)+$fixtureBoundary+$mocked.Substring($preNode.Extent.EndOffset)
+# Isolate only the actual missing-PawnIO admission branch and preceding
+# resource/status functions. Durable recovery and ownership are independently
+# tested; do not enter live task/process lookup or recovery on this fixture.
+# The executable fixture is bounded to the no-driver branch, even on failure.
+$begin=$mocked.IndexOf('# R264-SENSOR-GUARD-BOUNDARY-BEGIN',[StringComparison]::Ordinal)
+$install=$mocked.IndexOf('$BrokerPayload=Join-Path $PayloadDir',[StringComparison]::Ordinal)
+$stop=$mocked.IndexOf('# R294: Verify pinned embedded identity',$install,[StringComparison]::Ordinal)
+if($begin -lt 0 -or $install -le $begin -or $stop -le $install){throw 'R85 FIXTURE SECTION BOUNDARY INVALID'}
+$mocked=$mocked.Substring(0,$begin)+$mocked.Substring($install,$stop-$install)+"throw 'R85 NO-DRIVER BRANCH DID NOT EXIT'"+[char]10
+# Ensure this bounded copy has no top-level protected-path mutation authority.
+$oldRoot='$BrokerRoot=Join-Path $env:ProgramFiles ''TaskbarMonitorEnhanced\SensorBroker'''
+$oldJournal='$script:SensorJournalRoot=Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) ''TaskbarMonitorEnhanced\.tbme-sensor-rollback'''
+foreach($anchor in @($oldRoot,$oldJournal)){if([regex]::Matches($mocked,[regex]::Escape($anchor)).Count -ne 1){throw 'R85 FIXTURE ROOT ANCHOR MISMATCH'}}
+$mocked=$mocked.Replace($oldRoot,'$BrokerRoot=Join-Path (Split-Path -Parent $PSCommandPath) ''inert-broker''').Replace($oldJournal,'$script:SensorJournalRoot=Join-Path (Split-Path -Parent $PSCommandPath) ''inert-journal''')
 $tokVerify=$null;$errVerify=$null
 [void][Management.Automation.Language.Parser]::ParseInput($mocked,[ref]$tokVerify,[ref]$errVerify)
 if($errVerify.Count){throw 'R85 MOCK_HELPER_HAS_PARSER_ERRORS'}
@@ -157,6 +173,7 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $Payload 'LibreHardwareMonitor.zip'),[byte[]](1,2,3))
     $TestBackendSHA=(Get-FileHash -LiteralPath (Join-Path $Payload 'LibreHardwareMonitor.zip') -Algorithm SHA256).Hash
     [IO.File]::WriteAllBytes((Join-Path $App 'SensorBackend\LibreHardwareMonitor-0.9.6\LibreHardwareMonitorLib.dll'),[byte[]](1,2,3))
+    $TestInstalledBackendSHA=(Get-FileHash -LiteralPath (Join-Path $App 'SensorBackend\LibreHardwareMonitor-0.9.6\LibreHardwareMonitorLib.dll') -Algorithm SHA256).Hash
     [IO.File]::WriteAllText($Mock,$mocked,[Text.UTF8Encoding]::new($false))
     # A deliberately invalid hash must fail closed before even the synthetic
     # fixture log is created, proving the production gate was not mocked away.
@@ -204,7 +221,19 @@ try {
     }
     $lograw=Get-Content -LiteralPath $Log -Raw
     if($lograw -match 'PAWNIO_INSTALL_START|ROLLBACK_CAPTURE|SENSOR_PROCESS_DRAIN|REGISTER_TASK'){throw 'R85 PROTECTED MUTATION WAS ATTEMPTED'}
-    $files=@(Get-ChildItem -LiteralPath $Base -Recurse -File)
+    # Preserve PR98 canary checks while retaining PR117's authenticated IPC fixture.
+    $canaries=@(
+      [pscustomobject]@{Path=(Join-Path $Payload 'TaskbarMonitorSensorBroker.exe');Hash=$TestBrokerSHA}
+      [pscustomobject]@{Path=(Join-Path $Payload 'TaskbarMonitorSensorSupervisor.exe');Hash=$TestSupervisorSHA}
+      [pscustomobject]@{Path=(Join-Path $Payload 'LibreHardwareMonitor.zip');Hash=$TestBackendSHA}
+      [pscustomobject]@{Path=(Join-Path $App 'SensorBackend\LibreHardwareMonitor-0.9.6\LibreHardwareMonitorLib.dll');Hash=$TestInstalledBackendSHA}
+    )
+    foreach($canary in $canaries){
+        if((Get-FileHash -LiteralPath $canary.Path -Algorithm SHA256).Hash -cne $canary.Hash){
+            throw ('R85_FIXTURE_CANARY_CHANGED_'+[IO.Path]::GetFileName($canary.Path))
+        }
+    }
+    $files=@(Get-ChildItem -LiteralPath $Base -Force -Recurse -File)
     $allowed=@(
       'payload\TaskbarMonitorSensorBroker.exe','payload\TaskbarMonitorSensorSupervisor.exe',
       'payload\LibreHardwareMonitor.zip',

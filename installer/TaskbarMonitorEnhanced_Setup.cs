@@ -39,6 +39,9 @@ internal static partial class SetupProgram
     const string AppFolder="TaskbarMonitorEnhanced";
     const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TaskbarMonitorEnhanced";
     const int CompatibleSensorStateFreshSeconds=15;
+    // SHA-256 from build/dependencies.lock.json. Unlike a digest derived from
+    // the same unsigned PE at runtime, this rejects corrupted embedded ZIP bytes.
+    const string PinnedBackendZipSHA256="086D9F1B5A99E643EDC2CFAAAC16051685B551E4C5AC0B32A57C58C0E529C001";
 
     static readonly string[] RequiredResources=new string[] {
       "Payload.TaskbarMonitorEnhanced.exe",
@@ -68,8 +71,100 @@ internal static partial class SetupProgram
       "Payload.TaskbarMonitorEnhanced_Setup.cs"
     };
 
-    static string AppRoot { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),AppFolder); } }
-    static string AppExe { get { return Path.Combine(AppRoot,"TaskbarMonitorEnhanced.exe"); } }
+    // R316: the account-scoped installation must never follow a redirected
+    // or linked LocalAppData directory into another user's/system tree.
+    // Validate OS known-folder identity and ancestors before any I/O sink.
+    static string CanonicalAppRootFromKnownFolders(string knownLocal,string knownProfile)
+    {
+        if(String.IsNullOrWhiteSpace(knownLocal) || String.IsNullOrWhiteSpace(knownProfile) ||
+           !Path.IsPathRooted(knownLocal) || !Path.IsPathRooted(knownProfile))
+            throw new InvalidDataException("Canonical user profile or LocalAppData unavailable.");
+        string profile=Path.GetFullPath(knownProfile);
+        string local=Path.GetFullPath(knownLocal);
+        if(profile.StartsWith(@"\\",StringComparison.Ordinal) || local.StartsWith(@"\\",StringComparison.Ordinal) ||
+           String.Equals(profile,Path.GetPathRoot(profile),StringComparison.OrdinalIgnoreCase) ||
+           String.Equals(local,Path.GetPathRoot(local),StringComparison.OrdinalIgnoreCase) ||
+           !Regex.IsMatch(profile,@"^[A-Za-z]:\\") ||
+           !Regex.IsMatch(local,@"^[A-Za-z]:\\"))
+            throw new InvalidDataException("Canonical per-user installation rejects UNC or root-only paths.");
+        profile=profile.TrimEnd(Path.DirectorySeparatorChar);
+        local=local.TrimEnd(Path.DirectorySeparatorChar);
+        string expected=Path.GetFullPath(Path.Combine(profile,"AppData","Local")).TrimEnd(Path.DirectorySeparatorChar);
+        if(!String.Equals(local,expected,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("LocalAppData is not the canonical local folder of this user's profile.");
+        string app=Path.GetFullPath(Path.Combine(local,AppFolder));
+        string prefix=local+Path.DirectorySeparatorChar;
+        if(app.Length>1024 || !app.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ||
+           !String.Equals(Path.GetFileName(app),AppFolder,StringComparison.Ordinal))
+            throw new InvalidDataException("Application path escaped the per-user LocalAppData root.");
+        CheckRootAncestorsNoReparse(app);
+        return app;
+    }
+    static string AppRoot {
+        get { return CanonicalAppRootFromKnownFolders(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); }
+    }
+    // R327: elevated Sensor Helper accepts only direct children of the
+    // known profile's AppData\Local\Temp. Do not use mutable TEMP/TMP env.
+    // Reparse checks are fail-closed at these instants, not an atomic
+    // defence against concurrent same-user directory replacement.
+    static string CanonicalSensorTempFromKnownFolders(string knownLocal,string knownProfile)
+    {
+        string app=CanonicalAppRootFromKnownFolders(knownLocal,knownProfile);
+        string local=Path.GetDirectoryName(app);
+        if(String.IsNullOrWhiteSpace(local))
+            throw new InvalidDataException("Canonical user Temp parent is unavailable.");
+        string temp=Path.GetFullPath(Path.Combine(local,"Temp"));
+        if(temp.Length>1024 ||
+           !String.Equals(Path.GetDirectoryName(temp),local,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Canonical sensor Temp directory escaped its profile.");
+        CheckRootAncestorsNoReparse(temp);
+        return temp;
+    }
+
+    static string CreatePrivateSensorPayloadDirectory(string prefix)
+    {
+        if(prefix!="tbme_setup_" && prefix!="tbme_uninstall_")
+            throw new InvalidDataException("Unexpected private sensor payload prefix.");
+        string root=CanonicalSensorTempFromKnownFolders(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        Directory.CreateDirectory(root);
+        CheckRootAncestorsNoReparse(root);
+        string payload=Path.GetFullPath(Path.Combine(root,prefix+Guid.NewGuid().ToString("N")));
+        if(!String.Equals(Path.GetDirectoryName(payload),root,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Private sensor payload escaped canonical Temp.");
+        CheckRootAncestorsNoReparse(payload);
+        if(File.Exists(payload) || Directory.Exists(payload))
+            throw new IOException("Private sensor payload name already exists.");
+        Directory.CreateDirectory(payload);
+        CheckRootAncestorsNoReparse(payload);
+        return payload;
+    }
+        // Only remove the exact, empty private Uninstall staging directory.
+    // Never recurse through a user-writable path or delete an unknown recovery child.
+    static void TryDeletePrivateSensorPayloadDirectory(string payload)
+    {
+        try
+        {
+            if(String.IsNullOrWhiteSpace(payload))return;
+            string root=CanonicalSensorTempFromKnownFolders(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            string full=Path.GetFullPath(payload);
+            if(!String.Equals(Path.GetDirectoryName(full),root,StringComparison.OrdinalIgnoreCase))
+                return;
+            string leaf=Path.GetFileName(full);
+            if(!Regex.IsMatch(leaf,@"^tbme_uninstall_[0-9a-f]{32}$"))
+                return;
+            CheckRootAncestorsNoReparse(full);
+            if(Directory.Exists(full))
+                Directory.Delete(full,false);
+        }
+        catch{}
+    }
+static string AppExe { get { return Path.Combine(AppRoot,"TaskbarMonitorEnhanced.exe"); } }
     static string SensorResultPath { get { return Path.Combine(AppRoot,"Logs","sensor_install_result.json"); } }
     static string MainLaunchMode="PENDING";
 
@@ -99,6 +194,68 @@ internal static partial class SetupProgram
             input.CopyTo(output);
     }
 
+    // R322: consume only the PE-embedded ZIP stream, never a replaceable Temp ZIP.
+    // Validate the complete archive before modifying the existing user backend.
+    static void ExtractBackendFromArchive(Stream zipStream,string backendRoot)
+    {
+        if(zipStream==null || !zipStream.CanRead || !zipStream.CanSeek ||
+           zipStream.Length>10L*1024*1024)
+            throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_UNREADABLE");
+        using(ZipArchive archive=new ZipArchive(zipStream,ZipArchiveMode.Read,true))
+        {
+            HashSet<string> seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string root=Path.GetFullPath(backendRoot).TrimEnd(Path.DirectorySeparatorChar);
+            string prefix=root+Path.DirectorySeparatorChar;
+            long total=0;
+            foreach(ZipArchiveEntry entry in archive.Entries)
+            {
+                string name=entry.FullName;
+                if(String.IsNullOrEmpty(name) || name.StartsWith("/",StringComparison.Ordinal) ||
+                   name.EndsWith("/",StringComparison.Ordinal) || name.IndexOf('\\')>=0 ||
+                   name.IndexOf(':')>=0)
+                    throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_PATH_REFUSED");
+                foreach(string segment in name.Split('/'))
+                    if(String.IsNullOrEmpty(segment) || segment=="." || segment==".." ||
+                       segment.EndsWith(".",StringComparison.Ordinal) ||
+                       segment.EndsWith(" ",StringComparison.Ordinal) ||
+                       segment.IndexOfAny(Path.GetInvalidFileNameChars())>=0)
+                        throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_PATH_REFUSED");
+                string target=Path.GetFullPath(Path.Combine(root,
+                    name.Replace('/',Path.DirectorySeparatorChar)));
+                if(!target.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ||
+                   !seen.Add(name))
+                    throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_PATH_OR_DUPLICATE");
+                int unixType=(entry.ExternalAttributes>>16)&0xF000;
+                int winFlags=(entry.ExternalAttributes>>16)&(int)FileAttributes.ReparsePoint;
+                if(unixType==0xA000 || winFlags!=0)
+                    throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_LINK_REFUSED");
+                if(entry.Length<0 || entry.Length>8L*1024*1024 ||
+                   total+entry.Length>12203773L)
+                    throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_SIZE_REFUSED");
+                total+=entry.Length;
+            }
+            if(archive.Entries.Count!=43 || seen.Count!=43 || total!=12203773L)
+                throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_PIN_MISMATCH");
+
+            // R324: .NET Framework ZIP extraction does not authenticate the
+            // stored CRC or decompressed bytes. Reject any archive whose exact
+            // compressed bytes differ from the pinned dependency BEFORE
+            // deleting the previous per-user backend.
+            zipStream.Position=0;
+            using(SHA256 sha=SHA256.Create())
+            {
+                string actual=BitConverter.ToString(sha.ComputeHash(zipStream)).Replace("-","");
+                if(!String.Equals(actual,PinnedBackendZipSHA256,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("SENSOR_BACKEND_ARCHIVE_SHA_REFUSED");
+            }
+            zipStream.Position=0;
+            CheckRootAncestorsNoReparse(root);
+            if(Directory.Exists(root))Directory.Delete(root,true);
+            Directory.CreateDirectory(root);
+            archive.ExtractToDirectory(root);
+        }
+    }
+
     static void StopProcess(string name)
     {
         try{
@@ -121,8 +278,10 @@ internal static partial class SetupProgram
         readonly NamedPipeServerStream pipe;
         readonly IAsyncResult connecting;
         readonly string frame;
+        readonly byte[] packedHelper;
         public readonly string Name;
         public readonly string Nonce;
+        public readonly string HelperSHA256;
 
         internal static string BuildFrame(string mode,string payload,string root,string user)
         {
@@ -138,6 +297,8 @@ internal static partial class SetupProgram
         public SensorRequestServer(string mode,string payload,string root,string user)
         {
             frame=BuildFrame(mode,payload,root,user);
+            packedHelper=PackTrustedSensorHelper();
+            HelperSHA256=PackedHelperSha256(packedHelper);
             Name="tbme_sensor_request_"+Guid.NewGuid().ToString("N");
             Nonce=Guid.NewGuid().ToString("N");
             SecurityIdentifier sid=WindowsIdentity.GetCurrent().User;
@@ -197,8 +358,18 @@ internal static partial class SetupProgram
             if(!String.Equals(ReceiveLine(96,10000),"HELLO|"+Nonce,StringComparison.Ordinal))
                 throw new InvalidDataException("Elevated sensor handshake nonce mismatch.");
             byte[] bytes=Encoding.UTF8.GetBytes(frame+"\n");
-            pipe.Write(bytes,0,bytes.Length);
-            pipe.Flush();
+            byte[] header=BitConverter.GetBytes(packedHelper.Length);
+            // Only the authenticated PID/session/nonce peer receives the
+            // length-bounded helper bytes originating from the immutable PE.
+            Task sending=Task.Factory.StartNew(()=>{
+                pipe.Write(bytes,0,bytes.Length);
+                pipe.Write(header,0,header.Length);
+                pipe.Write(packedHelper,0,packedHelper.Length);
+                pipe.Flush();
+            });
+            if(!sending.Wait(timeoutMs))
+                throw new TimeoutException("Trusted sensor helper IPC delivery timed out.");
+            sending.GetAwaiter().GetResult();
             if(!String.Equals(ReceiveLine(96,10000),"ACK|"+Nonce,StringComparison.Ordinal))
                 throw new InvalidDataException("Elevated sensor IPC payload receipt mismatch.");
         }
@@ -483,67 +654,92 @@ internal static partial class SetupProgram
             throw new InvalidDataException("Trusted native helper literal not balanced.");
         return compact.ToString();
     }
-    static string BuildElevatedHelperCommand(string pipeName,string nonce,string statusPipe,string statusNonce)
+    static byte[] PackTrustedSensorHelper()
     {
-        if(!Regex.IsMatch(pipeName,@"^tbme_sensor_request_[a-f0-9]{32}$") ||
-           !Regex.IsMatch(nonce,@"^[a-f0-9]{32}$") ||
-           !Regex.IsMatch(statusPipe,@"^tbme_sensor_[a-f0-9]{32}$") ||
-           !Regex.IsMatch(statusNonce,@"^[a-f0-9]{32}$"))
-            throw new InvalidDataException("Elevated sensor IPC identifiers are invalid.");
-        string brokerHash=Sha256Resource("Payload.TaskbarMonitorSensorBroker.exe");
-        string supervisorHash=Sha256Resource("Payload.TaskbarMonitorSensorSupervisor.exe");
-        string backendHash=Sha256Resource("Payload.LibreHardwareMonitor.zip");
-        foreach(string hash in new[]{brokerHash,supervisorHash,backendHash})
-            if(!Regex.IsMatch(hash,@"^[0-9A-F]{64}$"))throw new InvalidDataException("PE sensor resource hash invalid.");
-        string packed;
         using(Stream source=Resource("Payload.TBME_Setup_Elevated_Helper.ps1"))
         {
             if(source==null)throw new InvalidDataException("PE-embedded sensor helper unavailable.");
             using(StreamReader reader=new StreamReader(source,Encoding.UTF8,true))
             {
                 string content=CompactTrustedHelperSource(reader.ReadToEnd());
-                if(content.Length<1000 || content.Length>120000 || content.IndexOf('\0')>=0)
+                byte[] bytes=new UTF8Encoding(false,true).GetBytes(content);
+                if(bytes.Length<1000 || bytes.Length>120000 || content.IndexOf('\0')>=0)
                     throw new InvalidDataException("Unexpected embedded sensor helper content.");
-                byte[] bytes=Encoding.UTF8.GetBytes(content);
                 using(MemoryStream compressed=new MemoryStream())
                 {
                     using(GZipStream zipper=new GZipStream(compressed,CompressionMode.Compress,true))
                         zipper.Write(bytes,0,bytes.Length);
-                    packed=Convert.ToBase64String(compressed.ToArray());
+                    byte[] packed=compressed.ToArray();
+                    if(packed.Length<1000 || packed.Length>120000)
+                        throw new InvalidDataException("Trusted sensor helper pipe length invalid.");
+                    return packed;
                 }
             }
         }
+    }
+
+    static string PackedHelperSha256(byte[] packed)
+    {
+        using(SHA256 sha=SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(packed)).Replace("-","");
+    }
+
+    // Preserve the four-identifier reflection contract used by native tests.
+    static string BuildElevatedHelperCommand(string pipeName,string nonce,string statusPipe,string statusNonce)
+    {
+        return BuildElevatedHelperCommandForHash(pipeName,nonce,statusPipe,statusNonce,
+            PackedHelperSha256(PackTrustedSensorHelper()));
+    }
+
+    static string BuildElevatedHelperCommandForHash(string pipeName,string nonce,string statusPipe,string statusNonce,string helperHash)
+    {
+        if(!Regex.IsMatch(pipeName,@"^tbme_sensor_request_[a-f0-9]{32}$") ||
+           !Regex.IsMatch(nonce,@"^[a-f0-9]{32}$") ||
+           !Regex.IsMatch(statusPipe,@"^tbme_sensor_[a-f0-9]{32}$") ||
+           !Regex.IsMatch(statusNonce,@"^[a-f0-9]{32}$") ||
+           !Regex.IsMatch(helperHash,@"^[0-9A-F]{64}$"))
+            throw new InvalidDataException("Elevated sensor IPC identifiers or helper hash invalid.");
+        string brokerHash=Sha256Resource("Payload.TaskbarMonitorSensorBroker.exe");
+        string supervisorHash=Sha256Resource("Payload.TaskbarMonitorSensorSupervisor.exe");
+        string backendHash=Sha256Resource("Payload.LibreHardwareMonitor.zip");
+        foreach(string hash in new[]{brokerHash,supervisorHash,backendHash})
+            if(!Regex.IsMatch(hash,@"^[0-9A-F]{64}$"))throw new InvalidDataException("PE sensor resource hash invalid.");
+        // PR98's length/hash-bounded PE helper transport, on PR117's authenticated
+        // request channel. Caller fields and helper bytes stay off the command line.
         string script=
             "$ErrorActionPreference='Stop'\n"+
-            "$blob=[Convert]::FromBase64String('"+packed+"')\n"+
-            "$memory=[IO.MemoryStream]::new($blob)\n"+
-            "$zip=[IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionMode]0)\n"+
-            "$reader=[IO.StreamReader]::new($zip,[Text.Encoding]::UTF8)\n"+
-            "try{$code=$reader.ReadToEnd()}finally{$reader.Dispose();$zip.Dispose();$memory.Dispose()}\n"+
             "function d([string]$s){[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s))}\n"+
             "function readl([IO.Stream]$s,[int]$max){$buf=[IO.MemoryStream]::new();try{for($i=0;$i -le $max;$i++){$v=$s.ReadByte();if($v -lt 0){throw 'IPC_EOF'};if($v -eq 10){return [Text.Encoding]::UTF8.GetString($buf.ToArray())};if($i -eq $max){throw 'IPC_LIMIT'};$buf.WriteByte([byte]$v)}}finally{$buf.Dispose()}}\n"+
+            "function readexact([IO.Stream]$s,[int]$n){$b=New-Object byte[] $n;$o=0;while($o -lt $n){$k=$s.Read($b,$o,$n-$o);if($k -le 0){throw 'TBME_HELPER_PIPE_BODY_EOF'};$o+=$k};return ,$b}\n"+
             "$pipe=[IO.Pipes.NamedPipeClientStream]::new('.','"+pipeName+"',[IO.Pipes.PipeDirection]::InOut)\n"+
-            "try{$pipe.Connect(30000);$hello=[Text.Encoding]::UTF8.GetBytes('HELLO|"+nonce+"'+[char]10);$pipe.Write($hello,0,$hello.Length);$pipe.Flush();$wire=readl $pipe 30000;$fields=$wire.Split('|');if($fields.Length -ne 4){throw 'IPC_FIELDS'};$mode=$fields[0];if($mode -cne 'Install' -and $mode -cne 'Uninstall'){throw 'IPC_MODE'};$p=d($fields[1]);$a=d($fields[2]);$u=d($fields[3]);if([string]::IsNullOrWhiteSpace($p) -or [string]::IsNullOrWhiteSpace($a) -or [string]::IsNullOrWhiteSpace($u)){throw 'IPC_EMPTY'};$ack=[Text.Encoding]::UTF8.GetBytes('ACK|"+nonce+"'+[char]10);$pipe.Write($ack,0,$ack.Length);$pipe.Flush()}finally{$pipe.Dispose()}\n"+
+            "try{\n"+
+            "$pipe.Connect(30000);$hello=[Text.Encoding]::UTF8.GetBytes('HELLO|"+nonce+"'+[char]10);$pipe.Write($hello,0,$hello.Length);$pipe.Flush()\n"+
+            "$wire=readl $pipe 30000;$fields=$wire.Split('|');if($fields.Length -ne 4){throw 'IPC_FIELDS'};$mode=$fields[0];if($mode -cne 'Install' -and $mode -cne 'Uninstall'){throw 'IPC_MODE'};$p=d($fields[1]);$a=d($fields[2]);$u=d($fields[3]);if([string]::IsNullOrWhiteSpace($p) -or [string]::IsNullOrWhiteSpace($a) -or [string]::IsNullOrWhiteSpace($u)){throw 'IPC_EMPTY'}\n"+
+            "$header=readexact $pipe 4;$length=[BitConverter]::ToInt32($header,0);if($length -lt 1000 -or $length -gt 120000){throw 'TBME_HELPER_PIPE_LENGTH_INVALID'};$blob=readexact $pipe $length\n"+
+            "$sha=[Security.Cryptography.SHA256]::Create();try{$actual=([BitConverter]::ToString($sha.ComputeHash($blob))).Replace('-','')}finally{$sha.Dispose()};if($actual -cne '"+helperHash+"'){throw 'TBME_HELPER_PIPE_SHA256_MISMATCH'}\n"+
+            "$memory=[IO.MemoryStream]::new($blob);$zip=[IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionMode]::Decompress);$plain=[IO.MemoryStream]::new();$buf=New-Object byte[] 4096\n"+
+            "try{while(($n=$zip.Read($buf,0,$buf.Length)) -gt 0){if($plain.Length+$n -gt 120000){throw 'TBME_HELPER_PIPE_DECODED_LIMIT'};$plain.Write($buf,0,$n)};if($plain.Length -lt 1000){throw 'TBME_HELPER_PIPE_DECODED_LENGTH'};$code=[Text.UTF8Encoding]::new($false,$true).GetString($plain.ToArray());if($code.IndexOf([char]0) -ge 0){throw 'TBME_HELPER_PIPE_DECODED_NULL'}}finally{$plain.Dispose();$zip.Dispose();$memory.Dispose()}\n"+
+            "$ack=[Text.Encoding]::UTF8.GetBytes('ACK|"+nonce+"'+[char]10);$pipe.Write($ack,0,$ack.Length);$pipe.Flush()\n"+
+            "}finally{$pipe.Dispose()}\n"+
             "& ([ScriptBlock]::Create($code)) -Mode $mode -PayloadDir $p -AppRoot $a -UserId $u -ExpectedBrokerSHA256 '"+brokerHash+"' -ExpectedSupervisorSHA256 '"+supervisorHash+"' -ExpectedBackendZipSHA256 '"+backendHash+"' -StatusPipe '"+statusPipe+"' -StatusNonce '"+statusNonce+"'\n";
         string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        if(encoded.Length<=30000)
-            return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
-        // Only immutable PE source, fixed syntax, strict random IDs and PE SHA256
-        // literals enter this fallback. All caller fields stay on the request pipe.
-        if(script.IndexOf('"')>=0 || script.IndexOf('\0')>=0)
-            throw new InvalidDataException("Unexpected quote or null in trusted IPC bootstrap.");
-        string fallback="-NoProfile -NonInteractive -WindowStyle Hidden -Command \"& { "+script+" }\"";
-        if(fallback.Length>30000)
-            throw new InvalidDataException("Trusted IPC bootstrap exceeds safe Windows command-line limit.");
-        return fallback;
+        if(encoded.Length>12000 || !Regex.IsMatch(encoded,@"^[A-Za-z0-9+/=]+$"))
+            throw new InvalidDataException("Trusted sensor helper pipe bootstrap is not bounded.");
+        return "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand "+encoded;
     }
 
     static ProcessStartInfo BuildElevatedSensorProcessInfo(string pipeName,string nonce,string statusPipe,string statusNonce)
     {
+        return BuildElevatedSensorProcessInfoForHash(pipeName,nonce,statusPipe,statusNonce,
+            PackedHelperSha256(PackTrustedSensorHelper()));
+    }
+
+    static ProcessStartInfo BuildElevatedSensorProcessInfoForHash(string pipeName,string nonce,string statusPipe,string statusNonce,string helperHash)
+    {
         ProcessStartInfo psi=new ProcessStartInfo();
         psi.FileName=TrustedSystemPowerShellPath();
         psi.WorkingDirectory=Path.GetDirectoryName(psi.FileName);
-        psi.Arguments=BuildElevatedHelperCommand(pipeName,nonce,statusPipe,statusNonce);
+        psi.Arguments=BuildElevatedHelperCommandForHash(pipeName,nonce,statusPipe,statusNonce,helperHash);
         psi.UseShellExecute=true;
         psi.Verb="runas";
         return psi;
@@ -554,7 +750,7 @@ internal static partial class SetupProgram
         using(SensorRequestServer request=new SensorRequestServer(mode,payload,appRoot,user))
         using(SensorStatusReceiver channel=new SensorStatusReceiver())
         {
-            ProcessStartInfo psi=BuildElevatedSensorProcessInfo(request.Name,request.Nonce,channel.Name,channel.Nonce);
+            ProcessStartInfo psi=BuildElevatedSensorProcessInfoForHash(request.Name,request.Nonce,channel.Name,channel.Nonce,request.HelperSHA256);
             Process elevated=null;
             Exception launchError=null;
             ManualResetEvent launchFinished=new ManualResetEvent(false);
@@ -617,6 +813,63 @@ internal static partial class SetupProgram
             }
             finally{elevated.Dispose();}
         }
+    }
+
+    static string Base64Utf8Argument(string value)
+    {
+        if(String.IsNullOrWhiteSpace(value) || value.Length>4096)
+            throw new InvalidDataException("Sensor helper argument missing or too long.");
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+    }
+
+    static string TrustedSystemPowerShellPath()
+    {
+        string system=Path.GetFullPath(Environment.SystemDirectory);
+        if(!Path.IsPathRooted(system) || !Directory.Exists(system))
+            throw new InvalidOperationException("Trusted Windows system directory unavailable.");
+        string first=Path.Combine(system,"WindowsPowerShell");
+        string folder=Path.Combine(first,"v1.0");
+        string exe=Path.Combine(folder,"powershell.exe");
+        if(!Directory.Exists(first) || !Directory.Exists(folder) || !File.Exists(exe))
+            throw new InvalidOperationException("Trusted Windows PowerShell executable missing.");
+        foreach(string candidate in new string[]{system,first,folder,exe})
+        {
+            if((File.GetAttributes(candidate)&FileAttributes.ReparsePoint)!=0)
+                throw new InvalidOperationException("Trusted PowerShell host is a reparse path.");
+        }
+        return exe;
+    }
+
+    static bool DeleteOwnedShortcut(string path,string expectedTarget,string expectedArguments)
+    {
+        if(!IsOwnedShortcut(path,expectedTarget,expectedArguments))
+            return false;
+        try
+        {
+            File.Delete(Path.GetFullPath(path));
+            return !File.Exists(path);
+        }
+        catch{return false;}
+    }
+
+    static void AssertFreshShortcutNameUnused(string path)
+    {
+        if(ShortcutNameOccupied(path))
+            throw new IOException("FOREIGN_SHORTCUT_NAME_CONFLICT: fresh install cannot replace an existing shortcut.");
+    }
+
+    static void AssertFreshInstallShortcutPreflight(bool desktop,bool startup)
+    {
+        string programs=Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+        AssertFreshShortcutNameUnused(Path.Combine(programs,Product+".lnk"));
+        AssertFreshShortcutNameUnused(Path.Combine(programs,Product+" - Repair Hardware Sensors.lnk"));
+        if(desktop)
+            AssertFreshShortcutNameUnused(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Product+".lnk"));
+        if(startup)
+            AssertFreshShortcutNameUnused(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+                "Taskbar Monitor Enhanced Startup Recovery.lnk"));
     }
 
     static void Shortcut(string path,string target)
@@ -781,6 +1034,16 @@ internal static partial class SetupProgram
         }
     }
 
+    // R321: hold a Windows read-only, no-write/no-delete sharing handle
+    // over the hash check AND Process.Start. A writable user-local executable
+    // cannot be replaced by a second handle during this bounded interval.
+    // This is not a proof against hostile parent-directory rename races.
+
+    // R326: .NET Framework defaults UseShellExecute=true for Process.Start(path).
+    // Explicitly create the exact SHA-verified Main as a process with no
+    // arguments, no shell association, and no implicit executable search.
+    // Pinned file bytes are guarded by OpenPinnedVerifiedMainForLaunch.
+    // User-writable ancestor directory swap races remain a distinct gate.
     static string Sha256Resource(string resourceName)
     {
         using(Stream s=Resource(resourceName))
@@ -1016,12 +1279,16 @@ internal static partial class SetupProgram
 
     static string PrepareSensorPayload()
     {
-        string payload=Path.Combine(Path.GetTempPath(),"tbme_setup_"+Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(payload);
+        string payload=CreatePrivateSensorPayloadDirectory("tbme_setup_");
         Extract("Payload.TaskbarMonitorSensorBroker.exe",Path.Combine(payload,"TaskbarMonitorSensorBroker.exe"));
         Extract("Payload.TaskbarMonitorSensorSupervisor.exe",Path.Combine(payload,"TaskbarMonitorSensorSupervisor.exe"));
-        // Public OSS Setup never stages a proprietary driver or mutable helper.
+        // This user-writable staging file is bound to the PE embedded ZIP hash
+        // before any elevated service changes; it is deleted with this payload.
         Extract("Payload.LibreHardwareMonitor.zip",Path.Combine(payload,"LibreHardwareMonitor.zip"));
+        // R297: never stage or elevate a third-party executable in user-writable
+        // Temp, even if an optional private PE contains a PawnIO resource.
+        // Reuse compatible preinstalled PawnIO, otherwise require separate
+        // official installation with explicit owner consent.
         return payload;
     }
 
@@ -1084,12 +1351,44 @@ internal static partial class SetupProgram
         return p+4<=json.Length && String.Equals(json.Substring(p,4),"true",StringComparison.OrdinalIgnoreCase);
     }
 
+    // R332: reuse of an optional elevated sensor layer is allowed only
+    // under the OS known ProgramFiles and verified same-user app root.
+    // Refuse observed reparse points before reusing protected hashes or
+    // user profile health state. These checks are path-based, not atomic.
+    static string ValidatedSensorReuseRoot(string knownProgramFiles,string knownLocal,string knownProfile)
+    {
+        if(String.IsNullOrWhiteSpace(knownProgramFiles) ||
+           !Path.IsPathRooted(knownProgramFiles))
+            throw new InvalidDataException("Trusted ProgramFiles root unavailable.");
+        string pf=Path.GetFullPath(knownProgramFiles).TrimEnd(Path.DirectorySeparatorChar);
+        if(pf.StartsWith(@"\\",StringComparison.Ordinal) ||
+           !Regex.IsMatch(pf,@"^[A-Za-z]:\\") ||
+           String.Equals(pf,Path.GetPathRoot(pf),StringComparison.OrdinalIgnoreCase) ||
+           pf.Length>512)
+            throw new InvalidDataException("Protected sensor reuse refuses UNC or root-only ProgramFiles.");
+        string userRoot=CanonicalAppRootFromKnownFolders(knownLocal,knownProfile);
+        string sensorRoot=Path.GetFullPath(Path.Combine(pf,AppFolder,"SensorBroker"));
+        string expectedParent=Path.GetFullPath(Path.Combine(pf,AppFolder));
+        if(!String.Equals(Path.GetDirectoryName(sensorRoot),expectedParent,
+                          StringComparison.OrdinalIgnoreCase) ||
+           sensorRoot.Length>1024)
+            throw new InvalidDataException("Protected sensor reuse escaped ProgramFiles.");
+        CheckRootAncestorsNoReparse(sensorRoot);
+        CheckRootAncestorsNoReparse(Path.Combine(sensorRoot,"TaskbarMonitorSensorBroker.exe"));
+        CheckRootAncestorsNoReparse(Path.Combine(sensorRoot,"TaskbarMonitorSensorSupervisor.exe"));
+        CheckRootAncestorsNoReparse(Path.Combine(userRoot,"sensor_supervisor_state.json"));
+        return sensorRoot;
+    }
+
     static bool TryReuseCompatibleSensorLayer(out SensorOutcome outcome)
     {
         outcome=null;
         try
         {
-            string sensorRoot=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"TaskbarMonitorEnhanced","SensorBroker");
+            string sensorRoot=ValidatedSensorReuseRoot(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
             string broker=Path.Combine(sensorRoot,"TaskbarMonitorSensorBroker.exe");
             string supervisor=Path.Combine(sensorRoot,"TaskbarMonitorSensorSupervisor.exe");
             string statePath=Path.Combine(AppRoot,"sensor_supervisor_state.json");
@@ -1150,7 +1449,6 @@ internal static partial class SetupProgram
             Directory.CreateDirectory(Path.Combine(AppRoot,"Logs"));
             try{File.Delete(SensorResultPath);}catch{}
             payload=PrepareSensorPayload();
-            string helper=Path.Combine(payload,"TBME_Setup_Elevated_Helper.ps1");
             string user=WindowsIdentity.GetCurrent().Name;
             int helperExit;
             try{
@@ -1197,6 +1495,29 @@ internal static partial class SetupProgram
         }
         catch{return false;}
     }
+    // R385: per-user upgrade cleanup must never run from a UAC-elevated
+    // Setup process. AppRoot is user-writable; path-based reparse preflights
+    // cannot make a concurrent same-user directory replacement atomic.
+    // UAC-disabled systems have no separate medium/high token boundary.
+    static bool IsUacEnabled()
+    {
+        try
+        {
+            using(RegistryKey hive=RegistryKey.OpenBaseKey(RegistryHive.LocalMachine,RegistryView.Registry64))
+            using(RegistryKey key=hive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",false))
+            {
+                object value=key==null?null:key.GetValue("EnableLUA");
+                return value==null || Convert.ToInt32(value)!=0;
+            }
+        }
+        catch{return true;}
+    }
+
+    static bool IsElevatedUpdateContext()
+    {
+        return IsUacEnabled() && IsCurrentProcessElevated();
+    }
+
 
     static SensorOutcome Install(bool desktop,bool startup)
     {
@@ -1207,6 +1528,8 @@ internal static partial class SetupProgram
         // product or user-owned files. Existing roots must use /update.
         if(Directory.Exists(AppRoot) || ExistingRegistered())
             throw new InvalidOperationException("Existing installation detected; use the guarded in-place updater.");
+        // Ownership conflicts are detected before touching Main, processes or AppRoot.
+        AssertFreshInstallShortcutPreflight(desktop,startup);
         StopProcess("TaskbarMonitorEnhanced");
 
         Directory.CreateDirectory(AppRoot);
@@ -1237,12 +1560,8 @@ internal static partial class SetupProgram
             Extract("Payload."+doc,Path.Combine(AppRoot,"Docs",doc));
 
         string backendRoot=Path.Combine(AppRoot,"SensorBackend","LibreHardwareMonitor-0.9.6");
-        if(Directory.Exists(backendRoot))Directory.Delete(backendRoot,true);
-        Directory.CreateDirectory(backendRoot);
-        string lhmZip=Path.Combine(Path.GetTempPath(),"tbme_lhm_"+Guid.NewGuid().ToString("N")+".zip");
-        Extract("Payload.LibreHardwareMonitor.zip",lhmZip);
-        ZipFile.ExtractToDirectory(lhmZip,backendRoot);
-        try{File.Delete(lhmZip);}catch{}
+        using(Stream backendZip=Resource("Payload.LibreHardwareMonitor.zip"))
+            ExtractBackendFromArchive(backendZip,backendRoot);
         WriteBackendState(backendRoot);
 
         SensorOutcome sensorOutcome;
@@ -1258,7 +1577,7 @@ internal static partial class SetupProgram
         Shortcut(startLink,AppExe);
         Shortcut(repairLink,uninstaller,"/repair-sensors","Repair or retry Taskbar Monitor Enhanced hardware sensors");
         if(desktop)Shortcut(desktopLink,AppExe);
-        else try{File.Delete(desktopLink);}catch{}
+        // Fresh install with desktop disabled does not touch any existing link.
 
         string recoveryLink=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Taskbar Monitor Enhanced Startup Recovery.lnk");
         using(RegistryKey run=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run")){
@@ -1266,7 +1585,7 @@ internal static partial class SetupProgram
             else run.DeleteValue("TaskbarMonitorEnhanced",false);
         }
         if(startup)Shortcut(recoveryLink,AppExe,"--startup-recovery","Delayed recovery launcher for Taskbar Monitor Enhanced Start-with-Windows.");
-        else try{File.Delete(recoveryLink);}catch{}
+        // Fresh install with startup disabled does not touch any existing link.
 
         using(RegistryKey key=Registry.CurrentUser.CreateSubKey(UninstallKey)){
             key.SetValue("DisplayName",Product);
@@ -1310,34 +1629,6 @@ internal static partial class SetupProgram
         WriteInstallState(sensorOutcome);
         return sensorOutcome;
     }
-
-    // R298: minimal forward-port from reviewed PR #80/R356 onto 1.7.10.
-    static string Base64Utf8Argument(string value)
-    {
-        if(String.IsNullOrWhiteSpace(value) || value.Length>4096)
-            throw new InvalidDataException("Sensor helper argument missing or too long.");
-        return Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
-    }
-
-
-    static string TrustedSystemPowerShellPath()
-    {
-        string system=Path.GetFullPath(Environment.SystemDirectory);
-        if(!Path.IsPathRooted(system) || !Directory.Exists(system))
-            throw new InvalidOperationException("Trusted Windows system directory unavailable.");
-        string first=Path.Combine(system,"WindowsPowerShell");
-        string folder=Path.Combine(first,"v1.0");
-        string exe=Path.Combine(folder,"powershell.exe");
-        if(!Directory.Exists(first) || !Directory.Exists(folder) || !File.Exists(exe))
-            throw new InvalidOperationException("Trusted Windows PowerShell executable missing.");
-        foreach(string candidate in new string[]{system,first,folder,exe})
-        {
-            if((File.GetAttributes(candidate)&FileAttributes.ReparsePoint)!=0)
-                throw new InvalidOperationException("Trusted PowerShell host is a reparse path.");
-        }
-        return exe;
-    }
-
 
     // R317: defer deletion until this unelevated Setup process exits.
     // Do not write executable scripts into mutable Temp and never run cmd.exe.
@@ -1411,18 +1702,26 @@ public sealed class TBMEDeferredDirectoryLeaseSet : IDisposable {
  static extern uint Final(SafeFileHandle file,StringBuilder path,uint size,uint flags);
  readonly Dictionary<string,SafeFileHandle> pins=new Dictionary<string,SafeFileHandle>(StringComparer.OrdinalIgnoreCase);
  public void Pin(string path){Pin(path,false);}
- public void Pin(string path,bool canDelete){
+ public void Pin(string path,bool canDelete){PinEntry(path,true,canDelete);}
+ public void PinFile(string path){PinEntry(path,false,true);}
+ void PinEntry(string path,bool directory,bool canDelete){
   if(String.IsNullOrWhiteSpace(path))throw new IOException(""R355_PIN_EMPTY_DIRECTORY"");
   string expected=Path.GetFullPath(path).TrimEnd('\\');
-  if(pins.ContainsKey(expected))return;
-  SafeFileHandle h=Create(expected,LIST|(canDelete?DELETE:0),SHARE_READ_WRITE,IntPtr.Zero,OPEN_EXISTING,BACKUP|OPEN_REPARSE,IntPtr.Zero);
+  SafeFileHandle existing;
+  if(pins.TryGetValue(expected,out existing)){
+   if(!directory)throw new IOException(""R355_PIN_DUPLICATE_FILE"");
+   Validate(existing,expected,true);return;
+  }
+  SafeFileHandle h=Create(expected,(directory?LIST:128u)|(canDelete?DELETE:0),SHARE_READ_WRITE,IntPtr.Zero,OPEN_EXISTING,BACKUP|OPEN_REPARSE,IntPtr.Zero);
   if(h.IsInvalid){int e=Marshal.GetLastWin32Error();h.Dispose();throw new IOException(""R355_PIN_CREATEFILE_WIN32_""+e);}
-  try{
+  try{Validate(h,expected,directory);pins.Add(expected,h);}catch{h.Dispose();throw;}
+ }
+ static void Validate(SafeFileHandle h,string expected,bool? directory){
    TAG t;
    if(!GetFileInformationByHandleEx(h,9,out t,(uint)Marshal.SizeOf(typeof(TAG))))
      throw new IOException(""R355_PIN_TAG_WIN32_""+Marshal.GetLastWin32Error());
-   if((t.Attributes&DIR)==0||(t.Attributes&REPARSE)!=0)
-     throw new IOException(""R355_PIN_NON_DIRECTORY_OR_REPARSE"");
+   if((t.Attributes&REPARSE)!=0||(directory.HasValue&&((t.Attributes&DIR)!=0)!=directory.Value))
+     throw new IOException(directory==false?""R355_PIN_NON_FILE_OR_REPARSE"":""R355_PIN_NON_DIRECTORY_OR_REPARSE"");
    StringBuilder b=new StringBuilder(4096);
    uint n=Final(h,b,(uint)b.Capacity,0);
    if(n==0||n>=b.Capacity)throw new IOException(""R355_PIN_FINAL_PATH_WIN32_""+Marshal.GetLastWin32Error());
@@ -1430,8 +1729,6 @@ public sealed class TBMEDeferredDirectoryLeaseSet : IDisposable {
    if(actual.StartsWith(@""\\?\"",StringComparison.Ordinal))actual=actual.Substring(4);
    if(!String.Equals(actual.TrimEnd('\\'),expected,StringComparison.OrdinalIgnoreCase))
      throw new IOException(""R355_PIN_REDIRECTED_DIRECTORY"");
-   pins.Add(expected,h);
-  }catch{h.Dispose();throw;}
  }
  public void Release(string path){
   string p=Path.GetFullPath(path).TrimEnd('\\');
@@ -1443,6 +1740,7 @@ public sealed class TBMEDeferredDirectoryLeaseSet : IDisposable {
    string p=Path.GetFullPath(path).TrimEnd('\\');
    SafeFileHandle h;
    if(!pins.TryGetValue(p,out h))throw new IOException(""R356_PIN_NOT_FOUND"");
+   Validate(h,p,null);
    DISP d=new DISP();d.DeleteFile=1;
    if(!SetFileInformationByHandle(h,4,ref d,(uint)Marshal.SizeOf(typeof(DISP))))
      throw new IOException(""R356_PIN_DELETE_WIN32_""+Marshal.GetLastWin32Error());
@@ -1500,19 +1798,13 @@ while($stack.Count -gt 0){
         if(($attrs -band [IO.FileAttributes]::Directory) -ne 0){
             $stack.Add($full)
         }else{
+            $lease.PinFile($full)
             $files.Add($full)
         }
     }
 }
-# Delete known files and then delete pinned empty directories by handle.
-foreach($file in $files){
-    $attrs=[IO.File]::GetAttributes($file)
-    if(($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-       ($attrs -band [IO.FileAttributes]::Directory) -ne 0){
-        throw 'TBME_CLEANUP_CHANGED_FILE'
-    }
-    [IO.File]::Delete($file)
-}
+# Delete exact pinned leaves and then pinned empty directories by handle.
+foreach($file in $files){$lease.DeletePinned($file)}
 foreach($dir in ($dirs|Sort-Object Length -Descending)){
     if(@([IO.Directory]::GetFileSystemEntries($dir)).Count -ne 0){
         throw 'TBME_CLEANUP_UNEXPECTED_MEMBER'
@@ -1549,42 +1841,40 @@ foreach($dir in ($dirs|Sort-Object Length -Descending)){
 
         StopProcess("TaskbarMonitorEnhanced");
 
-        string payload=Path.Combine(Path.GetTempPath(),"tbme_uninstall_"+Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(payload);
-        string helper=Path.Combine(payload,"TBME_Setup_Elevated_Helper.ps1");
-        Extract("Payload.TBME_Setup_Elevated_Helper.ps1",helper);
+        string payload=CreatePrivateSensorPayloadDirectory("tbme_uninstall_");
         string user=WindowsIdentity.GetCurrent().Name;
 
-        int helperExit=ElevatedHelper("Uninstall",payload,AppRoot,user,90000);
+        int helperExit;
+        try{helperExit=ElevatedHelper("Uninstall",payload,AppRoot,user,90000);}
+        finally{TryDeletePrivateSensorPayloadDirectory(payload);}
         if(helperExit!=0)
             throw new InvalidOperationException("Protected sensor removal failed. Exit code: "+helperExit);
 
-        try{File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Product+".lnk"));}catch{}
-        try{File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Product+".lnk"));}catch{}
-        try{File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Product+" - Repair Hardware Sensors.lnk"));}catch{}
+        try{DeleteOwnedShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Product+".lnk"),AppExe,"");}catch{}
+        try{DeleteOwnedShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Product+".lnk"),AppExe,"");}catch{}
+        try{DeleteOwnedShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Product+" - Repair Hardware Sensors.lnk"),Path.Combine(AppRoot,"Uninstall.exe"),"/repair-sensors");}catch{}
 
         using(RegistryKey run=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
             run.DeleteValue("TaskbarMonitorEnhanced",false);
-        try{File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Taskbar Monitor Enhanced Startup Recovery.lnk"));}catch{}
+        try{DeleteOwnedShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Taskbar Monitor Enhanced Startup Recovery.lnk"),AppExe,"--startup-recovery");}catch{}
         Registry.CurrentUser.DeleteSubKeyTree(UninstallKey,false);
 
-        // R298: port the previously reviewed R356 handle-bound deferred cleanup
-        // to the v1.7.10 source; never generate an executable .cmd in mutable Temp.
-        // The helper waits for the exact parent PID/start ticks before deleting
-        // only the canonical owner AppRoot. Fail closed on reparse/unknown entries.
+        // R298: port the previously reviewed R356 handle-bound deferred cleanup.
+        // Wait for the user to close the dialog before launching cleanup;
+        // then the cleanup process waits for this parent to exit.
+        if(!quiet)
+            MessageBox.Show(Product+" uninstall steps completed. Local files will be removed after this window closes.","Uninstall complete",MessageBoxButtons.OK,MessageBoxIcon.Information);
         using(Process self=Process.GetCurrentProcess())
         {
-            ProcessStartInfo deferredCleanup=BuildDeferredUninstallCleanupProcessInfo(
+            ProcessStartInfo info=BuildDeferredUninstallCleanupProcessInfo(
                 AppRoot,self.Id,self.StartTime.ToUniversalTime().Ticks);
-            using(Process delayed=Process.Start(deferredCleanup))
+            using(Process delayed=Process.Start(info))
             {
                 if(delayed==null)
                     throw new IOException("Trusted deferred uninstall cleanup did not start.");
             }
         }
 
-        if(!quiet)
-            MessageBox.Show(Product+" was removed.","Uninstall complete",MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
 
     static int Verify(string path)
@@ -2443,7 +2733,11 @@ internal static partial class SetupProgram
     {
         string path=Path.Combine(UpgradeRoot,"phase.txt");
         string tmp=Path.Combine(UpgradeRoot,"phase.tmp");
-        File.WriteAllText(tmp,UpgradeStageMarker+"|"+phase,Encoding.ASCII);
+        // R370: the stage journal has a fixed temp filename for crash recovery.
+        // Create it exclusively: never truncate a pre-planted hard-link alias.
+        using(FileStream stream=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+        using(StreamWriter writer=new StreamWriter(stream,Encoding.ASCII))
+            writer.Write(UpgradeStageMarker+"|"+phase);
         if(File.Exists(path))File.Replace(tmp,path,null);
         else File.Move(tmp,path);
     }
@@ -2540,22 +2834,102 @@ internal static partial class SetupProgram
 
     static void CleanOwnedStage(List<StageEntry> rows)
     {
+        // Only the exactly indexed files AND their implied directories belong
+        // to this transient stage. An unknown empty directory must survive:
+        // Directory.Delete(root,true) would otherwise silently remove it.
+        string stageRoot=Path.GetFullPath(UpgradeRoot);
         HashSet<string> known=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> knownDirectories=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        knownDirectories.Add(stageRoot);
+        knownDirectories.Add(Path.GetFullPath(Path.Combine(stageRoot,"old")));
+        knownDirectories.Add(Path.GetFullPath(Path.Combine(stageRoot,"new")));
         foreach(string filename in new string[]{"owner.txt","phase.txt","index.txt","phase.tmp","previous_version.txt"})
             known.Add(Path.GetFullPath(Path.Combine(UpgradeRoot,filename)));
         foreach(StageEntry r in rows){
-            known.Add(Path.GetFullPath(Stage("old",r.Rel)));
-            known.Add(Path.GetFullPath(Stage("new",r.Rel)));
+            foreach(string part in new string[]{"old","new"}){
+                string file=Path.GetFullPath(Stage(part,r.Rel));
+                known.Add(file);
+                string directory=Path.GetDirectoryName(file);
+                while(!String.Equals(directory,stageRoot,StringComparison.OrdinalIgnoreCase)){
+                    if(String.IsNullOrEmpty(directory) ||
+                       !directory.StartsWith(stageRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Upgrade stage entry escaped its canonical root.");
+                    knownDirectories.Add(directory);
+                    directory=Path.GetDirectoryName(directory);
+                }
+            }
         }
-        foreach(string path in Directory.GetFiles(UpgradeRoot,"*",SearchOption.AllDirectories))
-            if(!known.Contains(Path.GetFullPath(path)))
-                throw new InvalidOperationException("Unknown file inside update stage; leave stage intact: "+path);
-        foreach(string path in Directory.GetDirectories(UpgradeRoot,"*",SearchOption.AllDirectories))
-            if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+        // R379: never descend across a junction before checking its identity.
+        // Recursive GetFiles traverses NTFS directory junctions to outside
+        // the stage before the old reparse-directory check could reject them.
+        // Enumerate one level at a time, validate every child, then descend.
+        Stack<string> pending=new Stack<string>();
+        pending.Push(stageRoot);
+        while(pending.Count!=0){
+            string directory=pending.Pop();
+            if((File.GetAttributes(directory)&FileAttributes.ReparsePoint)!=0)
                 throw new IOException("Unexpected upgrade stage reparse directory.");
-        Directory.Delete(UpgradeRoot,true);
+            foreach(string path in Directory.GetFiles(directory,"*",SearchOption.TopDirectoryOnly)){
+                if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Unexpected upgrade stage reparse file.");
+                if(!known.Contains(Path.GetFullPath(path)))
+                    throw new InvalidOperationException("Unknown file inside update stage; leave stage intact: "+path);
+            }
+            foreach(string path in Directory.GetDirectories(directory,"*",SearchOption.TopDirectoryOnly)){
+                if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Unexpected upgrade stage reparse directory.");
+                if(!knownDirectories.Contains(Path.GetFullPath(path)))
+                    throw new InvalidOperationException("Unknown directory inside update stage; leave stage intact: "+path);
+                pending.Push(path);
+            }
+        }
+        // R384: repeat the complete per-level inventory immediately before
+        // deleting ANY journal or payload file. This catches late unindexed
+        // members introduced after the first preflight and leaves the complete
+        // recovery journal intact when cleanup must fail closed.
+        pending.Push(stageRoot);
+        while(pending.Count!=0){
+            string directory=pending.Pop();
+            if((File.GetAttributes(directory)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException("Unexpected upgrade stage reparse directory.");
+            foreach(string path in Directory.GetFiles(directory,"*",SearchOption.TopDirectoryOnly)){
+                if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Unexpected upgrade stage reparse file.");
+                if(!known.Contains(Path.GetFullPath(path)))
+                    throw new InvalidOperationException("Unknown file inside update stage; leave stage intact: "+path);
+            }
+            foreach(string path in Directory.GetDirectories(directory,"*",SearchOption.TopDirectoryOnly)){
+                if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Unexpected upgrade stage reparse directory.");
+                if(!knownDirectories.Contains(Path.GetFullPath(path)))
+                    throw new InvalidOperationException("Unknown directory inside update stage; leave stage intact: "+path);
+                pending.Push(path);
+            }
+        }
+        // R383: after the exact inventory, remove ONLY indexed entries.
+        // Recursive deletion would erase a foreign file/empty directory added
+        // after the preflight scan. Deleting only known files and then named
+        // EMPTY directories refuses late unknown members instead of wiping them.
+        // This is fail-closed preservation, not an atomic guard against a
+        // concurrent directory rename/reparse swap.
+        foreach(string file in known){
+            if(!File.Exists(file))continue;
+            if((File.GetAttributes(file)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException("Upgrade cleanup refuses a changed reparse file.");
+            File.Delete(file);
+        }
+        List<string> deepestFirst=new List<string>(knownDirectories);
+        deepestFirst.Sort(delegate(string a,string b){
+            int length=b.Length.CompareTo(a.Length);
+            return length!=0?length:StringComparer.OrdinalIgnoreCase.Compare(a,b);
+        });
+        foreach(string directory in deepestFirst){
+            if(!Directory.Exists(directory))continue;
+            if((File.GetAttributes(directory)&FileAttributes.ReparsePoint)!=0)
+                throw new IOException("Upgrade cleanup refuses a changed reparse directory.");
+            Directory.Delete(directory,false);
+        }
     }
-
     static void RestoreInterruptedUpgrade(List<StageEntry> rows)
     {
         string priorVersionPath=Path.Combine(UpgradeRoot,"previous_version.txt");
@@ -2699,6 +3073,10 @@ internal static partial class SetupProgram
 
     static SensorOutcome UpgradeExisting()
     {
+        // R385: only the unelevated per-user Setup may recover or clean this
+        // user-writable stage. The optional sensor helper is elevated separately.
+        if(IsElevatedUpdateContext())
+            throw new InvalidOperationException("In-place upgrades must run without elevation while UAC is enabled; start Setup normally. Only the protected sensor helper requests elevation.");
         if(!Directory.Exists(AppRoot))throw new InvalidOperationException("Canonical user app root missing; /update cannot create a second installation.");
         CheckNoReparse(AppRoot);
         RefuseNewerInstalledVersionBeforeRecovery();

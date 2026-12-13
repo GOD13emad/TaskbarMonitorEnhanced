@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$SupervisorExecutable,
     [Parameter(Mandatory=$true)][string]$BrokerExecutable
@@ -18,15 +18,20 @@ $brokerAssembly=[Reflection.Assembly]::LoadFrom($brokerPath)
 $supervisorType=$supervisorAssembly.GetType('TaskbarMonitorSensorSupervisor',$true)
 $brokerType=$brokerAssembly.GetType('TaskbarMonitorSensorBroker.Program',$true)
 $flags=[Reflection.BindingFlags]'Static,NonPublic'
-$parseSupervisor=$supervisorType.GetMethod('ParseArgs',$flags)
+$parseActual=$supervisorType.GetMethod('ParseArgs',$flags)
+$parseSupervisor=$supervisorType.GetMethod('ParseArgsForRoots',$flags)
 $buildSupervisor=$supervisorType.GetMethod('BuildBrokerStartInfo',$flags)
 $parseBroker=$brokerType.GetMethod('TryParseLaunch',$flags)
-if(!$parseSupervisor -or !$buildSupervisor -or !$parseBroker){throw 'LAUNCH_CONTRACT_MISSING'}
+if(!$parseActual -or !$parseSupervisor -or !$buildSupervisor -or !$parseBroker){throw 'LAUNCH_CONTRACT_MISSING'}
 
 function Parse-Supervisor {
     param([AllowNull()][AllowEmptyCollection()][string[]]$Vector)
-    $p=New-Object 'object[]' 1
+    $p=New-Object 'object[]' 5
     $p[0]=$Vector
+    $p[1]=$protectedDir.PSObject.BaseObject
+    $p[2]=$programFiles.PSObject.BaseObject
+    $p[3]=$profile.PSObject.BaseObject
+    $p[4]=$localData.PSObject.BaseObject
     return [bool]$parseSupervisor.Invoke($null,$p)
 }
 function Build-Supervisor([string]$mode){
@@ -77,7 +82,24 @@ public static class TbmeArgvFixture
     }
 }
 '@
-$localData=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+# Exercise the same private admission function against an isolated synthetic
+# ProgramFiles and profile tree. No actual product installation is touched.
+$fixtureRoot=Join-Path ([IO.Path]::GetFullPath($env:TEMP)) ('tbme-launch-contract-'+[Guid]::NewGuid().ToString('N'))
+if([IO.Directory]::Exists($fixtureRoot)){throw 'LAUNCH_FIXTURE_COLLISION'}
+$programFiles=Join-Path $fixtureRoot 'Program Files'
+$profile=Join-Path $fixtureRoot 'Profile With Spaces'
+$localData=Join-Path $profile 'AppData\Local'
+$protectedDir=Join-Path $programFiles 'TaskbarMonitorEnhanced\SensorBroker'
+$packageBroker=$brokerPath
+$brokerPath=Join-Path $protectedDir 'TaskbarMonitorSensorBroker.exe'
+try {
+[void][IO.Directory]::CreateDirectory($protectedDir)
+[void][IO.Directory]::CreateDirectory((Join-Path $localData 'TaskbarMonitorEnhanced'))
+[IO.File]::Copy($packageBroker,$brokerPath,$false)
+# The real entry point must refuse a package outside the protected directory.
+$actual=New-Object 'object[]' 1
+$actual[0]=[string[]]@()
+if([bool]$parseActual.Invoke($null,$actual)){throw 'PACKAGE_LOCAL_ENTRYPOINT_ADMITTED'}
 $outputRoot=[IO.Path]::GetFullPath((Join-Path $localData 'TaskbarMonitorEnhanced'))
 $expectedCpu=Join-Path $outputRoot 'cpu_temp_broker.json'
 $expectedGpu=Join-Path $outputRoot 'gpu_temp_broker.json'
@@ -87,7 +109,7 @@ $cpuField=$supervisorType.GetField('CpuOutput',$flags)
 $gpuField=$supervisorType.GetField('GpuOutput',$flags)
 $storageField=$supervisorType.GetField('StorageOutput',$flags)
 if(!$brokerField -or !$cpuField -or !$gpuField -or !$storageField){throw 'SUPERVISOR_PATH_FIELDS_MISSING'}
-$cases=0
+$cases=1
 
 $supervisorFixtures=@(
     [pscustomobject]@{Vector=[string[]]@()},
@@ -97,7 +119,7 @@ $supervisorFixtures=@(
 )
 foreach($fixture in $supervisorFixtures){
     if(!(Parse-Supervisor -Vector $fixture.Vector)){throw 'SUPERVISOR_INSTALLED_OR_LEGACY_CONTRACT_REJECTED'}
-    if(![string]::Equals([string]$brokerField.GetValue($null),$brokerPath,[StringComparison]::OrdinalIgnoreCase)){throw 'SUPERVISOR_BROKER_PATH_NOT_ASSEMBLY_SIBLING'}
+    if(![string]::Equals([string]$brokerField.GetValue($null),$brokerPath,[StringComparison]::OrdinalIgnoreCase)){throw ('SUPERVISOR_BROKER_PATH_NOT_PROTECTED_CANONICAL actual='+[string]$brokerField.GetValue($null)+' expected='+$brokerPath)}
     foreach($pair in @(
         @{field=$cpuField;expected=$expectedCpu},
         @{field=$gpuField;expected=$expectedGpu},
@@ -173,4 +195,17 @@ foreach($fixture in $brokerNegative){
 }
 Expect-BuildRejected '--unsupported-mode'
 $cases++
+# Refuse a noncanonical executable directory using the same production method.
+$invalid=New-Object 'object[]' 5
+$invalid[0]=[string[]]@()
+$invalid[1]=([IO.Path]::GetDirectoryName($packageBroker))
+$invalid[2]=$programFiles.PSObject.BaseObject
+$invalid[3]=$profile.PSObject.BaseObject
+$invalid[4]=$localData.PSObject.BaseObject
+if([bool]$parseSupervisor.Invoke($null,$invalid)){throw 'WRONG_EXECUTABLE_DIRECTORY_ADMITTED'}
+Expect-BuildRejected '--run-cpu'
+$cases++
 "TBME_SENSOR_LAUNCH_CONTRACT_PASS Cases=$cases"
+} finally {
+    if([IO.Directory]::Exists($fixtureRoot)){[IO.Directory]::Delete($fixtureRoot,$true)}
+}

@@ -82,11 +82,21 @@ if(-not $code.Contains($pipeName) -or -not $code.Contains($nonce) -or
     throw 'TBME_SENSOR_IPC_COMMAND_CONTAINS_CALLER_DATA_OR_LACKS_HANDSHAKE'
 }
 $checks++
-$match=[regex]::Match($code,
-  "(?m)^\`$blob=\[Convert\]::FromBase64String\('(?<payload>[A-Za-z0-9+/=]+)'\)$")
-if(-not $match.Success){throw 'TBME_SENSOR_IPC_PE_GZIP_MISSING'}
-$memory=[IO.MemoryStream]::new(
-  [Convert]::FromBase64String($match.Groups['payload'].Value))
+# The current Helper is too large for a safe Windows command line.
+# Verify the exact packed PE bytes and hash bound into the fixed bootstrap.
+$packMethod=$type.GetMethod('PackTrustedSensorHelper',$flags,$null,[Type[]]@(),$null)
+if(-not $packMethod){throw 'TBME_SENSOR_IPC_PE_GZIP_PACK_METHOD_MISSING'}
+$packed=[byte[]]$packMethod.Invoke($null,$null)
+if($packed.Length -lt 1000 -or $packed.Length -gt 120000){throw 'TBME_SENSOR_IPC_PE_GZIP_SIZE'}
+$sha=[Security.Cryptography.SHA256]::Create()
+try{$packedHash=[BitConverter]::ToString($sha.ComputeHash($packed)).Replace('-','')}finally{$sha.Dispose()}
+if(-not $code.Contains($packedHash) -or
+   -not $code.Contains('TBME_HELPER_PIPE_SHA256_MISMATCH') -or
+   $code.Contains([Convert]::ToBase64String($packed)) -or
+   $psi.Arguments.Length -gt 12064){
+    throw 'TBME_SENSOR_IPC_PE_GZIP_PIPE_HASH_BOUNDARY'
+}
+$memory=[IO.MemoryStream]::new($packed)
 $zip=[IO.Compression.GZipStream]::new(
   $memory,[IO.Compression.CompressionMode]::Decompress)
 $reader=[IO.StreamReader]::new($zip,[Text.Encoding]::UTF8)
@@ -305,7 +315,7 @@ $definitions=@(
  'Assert-SensorBoundaryNoReparse',
  'Open-VerifiedSensorResource',
  'Copy-VerifiedSensorResource',
- 'Expand-VerifiedSensorBackend'
+ 'Get-VerifiedSensorBackendEntries'
 )
 $helper=Join-Path $repo 'installer\TBME_Setup_Elevated_Helper.ps1'
 $helperTokens=$null;$helperErrors=$null
@@ -349,19 +359,22 @@ try{
  try{
   $archive=[IO.Compression.ZipArchive]::new($disk,[IO.Compression.ZipArchiveMode]::Create,$true)
   try{
-   $entry=$archive.CreateEntry('LibreHardwareMonitorLib.dll')
-   $content=[Text.Encoding]::UTF8.GetBytes('trusted-lib-bytes')
-   $payload=$entry.Open()
-   try{$payload.Write($content,0,$content.Length)}finally{$payload.Dispose()}
+   foreach($name in (@('LibreHardwareMonitorLib.dll')+@(1..42|ForEach-Object{'fixture'+$_+'.dll'}))){
+    $entry=$archive.CreateEntry($name)
+    $content=[Text.Encoding]::UTF8.GetBytes('trusted-lib-bytes')
+    $payload=$entry.Open()
+    try{$payload.Write($content,0,$content.Length)}finally{$payload.Dispose()}
+   }
   }finally{$archive.Dispose()}
  }finally{$disk.Dispose()}
  $trustedZipHash=(Get-FileHash -LiteralPath $zipPath).Hash
  $backend=Open-VerifiedSensorResource $zipPath $trustedZipHash
- $backendDir=Join-Path $bench 'safe-backend'
- [void][IO.Directory]::CreateDirectory($backendDir)
- try{Expand-VerifiedSensorBackend $backend $backendDir}
- finally{$backend.Dispose()}
- if([IO.File]::ReadAllText((Join-Path $backendDir 'LibreHardwareMonitorLib.dll')) -cne 'trusted-lib-bytes'){
+ try{
+  $entries=Get-VerifiedSensorBackendEntries $backend
+  if($entries.Count -ne 43 -or !$backend.CanRead -or $backend.Position -ne 0){throw 'TBME_PINNED_BACKEND_INVENTORY_OR_LEASE_MISMATCH'}
+ }finally{$backend.Dispose()}
+ $lib=@($entries|Where-Object Rel -ceq 'LibreHardwareMonitorLib.dll')
+ if($lib.Count -ne 1 -or [Text.Encoding]::UTF8.GetString($lib[0].Bytes) -cne 'trusted-lib-bytes'){
   throw 'TBME_PINNED_BACKEND_EXTRACTION_MISMATCH'
  }
  $malicious=Join-Path $bench 'malicious-backend.zip'
@@ -370,9 +383,11 @@ try{
  try{
   $archive=[IO.Compression.ZipArchive]::new($disk,[IO.Compression.ZipArchiveMode]::Create,$true)
   try{
-   $entry=$archive.CreateEntry('../escape-marker.bin')
-   $payload=$entry.Open()
-   try{$payload.WriteByte(42)}finally{$payload.Dispose()}
+   foreach($name in (@('../escape-marker.bin','LibreHardwareMonitorLib.dll')+@(1..41|ForEach-Object{'fixture'+$_+'.dll'}))){
+    $entry=$archive.CreateEntry($name)
+    $payload=$entry.Open()
+    try{$payload.WriteByte(42)}finally{$payload.Dispose()}
+   }
   }finally{$archive.Dispose()}
  }finally{$disk.Dispose()}
  $evilHash=(Get-FileHash -LiteralPath $malicious).Hash
@@ -381,9 +396,9 @@ try{
  [void][IO.Directory]::CreateDirectory($evilDir)
  $refused=$false
  try{
-  try{Expand-VerifiedSensorBackend $evil $evilDir}
+  try{$null=Get-VerifiedSensorBackendEntries $evil}
   catch{
-   if($_.Exception.Message -like '*SENSOR_BACKEND_ENTRY_TRAVERSAL_REFUSED*'){$refused=$true}
+   if($_.Exception.Message -like '*SENSOR_BACKEND_ZIP_UNSAFE_ENTRY*'){$refused=$true}
    else{throw}
   }
  }finally{$evil.Dispose()}
@@ -403,14 +418,14 @@ if($original.Contains('Join-Path $PayloadDir ''_sensor_rollback''') -or
  throw 'TBME_ELEVATED_USER_TEMP_OR_PROFILE_DELETE_REINTRODUCED'
 }
 foreach($required in @(
-    'Join-Path ([IO.Path]::GetDirectoryName($BrokerRoot)) ''.tbme-sensor-rollback''',
-    'SENSOR_ROLLBACK_EXISTING_PROTECTED_JOURNAL_REFUSED',
+    'TaskbarMonitorEnhanced\.tbme-sensor-rollback',
+    'SENSOR_JOURNAL_ALREADY_EXISTS',
     'SENSOR_JOURNAL_UNTRUSTED_WRITE_ACE',
-    'SENSOR_ROLLBACK_PROTECTED_SNAPSHOT_CHANGED',
-    'Assert-ProtectedSensorRollback',
-    'SENSOR_ROLLBACK_RESTORED_TREE_SHA_MISMATCH',
-    '$stateTs -ge $script:SensorStartedUtc',
-    '$ts -ge $script:SensorStartedUtc'
+    'SENSOR_JOURNAL_SNAPSHOT_HASH_MISMATCH',
+    'Assert-SensorDurableJournal',
+    'SENSOR_JOURNAL_REPLAY_FINAL_SHA_FAILED',
+    'Test-SensorActivationFreshness $stateTs $script:SensorStartedUtc',
+    'Test-SensorActivationFreshness $ts $script:SensorStartedUtc'
 )){
  if(-not $original.Contains($required) -or -not $roundtrip.Contains($required)){
   throw ('TBME_PROTECTED_ROLLBACK_SOURCE_OR_PE_MISSING_'+$required)
@@ -421,8 +436,11 @@ $helperAst=[Management.Automation.Language.Parser]::ParseFile(
  $helper,[ref]$helperTokens,[ref]$helperErrors)
 if(@($helperErrors).Count){throw 'TBME_PROTECTED_JOURNAL_PARSER_FAILURE'}
 foreach($name in @('Assert-SensorBoundaryNoReparse','Assert-SensorJournalTrustedAcl',
-                   'Get-ProtectedSensorTreeInventory','New-ProtectedSensorRollback',
-                   'Assert-ProtectedSensorRollback','Clear-ProtectedSensorRollback')){
+                   'Get-ProtectedSensorTreeInventory','Get-SensorJournalHash',
+                   'Assert-SensorJournalRelative','Write-SensorJournalUnique',
+                   'Assert-SensorDurableJournal','New-SensorDurableJournal',
+                   'Get-SensorJournalTerminal','Write-SensorJournalTerminal',
+                   'Restore-SensorJournalOldFilesOnly','Test-SensorActivationFreshness')){
  $nodes=@($helperAst.FindAll({param($n)
    $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
    [string]::Equals($n.Name,$name,[StringComparison]::Ordinal)},$true))
@@ -490,6 +508,55 @@ try{
  }
  if(-not $denied){throw 'TBME_UNTRUSTED_WRITER_ACE_ACCEPTED'}
  'TBME_PROTECTED_ROLLBACK_ACL_SHA_AND_UNTRUSTED_WRITER_NEGATIVES_PASS Cases=4'
+ # Native production freshness predicate, no timing-dependent sleeps.
+ $now=[datetime]::UtcNow
+ $start=$now.AddSeconds(-5)
+ $freshCases=@(
+  @{Sample=$start;Start=$start;Accept=$true},
+  @{Sample=$now;Start=$start;Accept=$true},
+  @{Sample=$start.AddTicks(-1);Start=$start;Accept=$false},
+  @{Sample=$now.AddTicks(1);Start=$start;Accept=$false},
+  @{Sample=$now.AddSeconds(-15);Start=$now.AddSeconds(-20);Accept=$false},
+  @{Sample=$now.AddSeconds(-14);Start=$now.AddSeconds(-20);Accept=$true}
+ )
+ foreach($c in $freshCases){
+  if((Test-SensorActivationFreshness $c.Sample $c.Start $now) -ne $c.Accept){throw 'TBME_SENSOR_FRESHNESS_REGRESSION'}
+ }
+ 'TBME_SENSOR_ACTIVATION_FRESHNESS_PASS Cases=6'
+ # Exercise the exact durable journal against a second protected fixture.
+ # No task, driver, actual installation, or live owner path is involved.
+ $durable=Join-Path $fixture 'durable'
+ $live=Join-Path $fixture 'synthetic-live'
+ [void][IO.Directory]::CreateDirectory($live,$acl)
+ $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ $old=[Text.Encoding]::UTF8.GetBytes('OLD_FIXTURE_BYTES')
+ $rows=@([pscustomobject]@{Rel='original.bin';Data=$old})
+ New-SensorDurableJournal $durable $sid $rows '' @('original.bin','new.bin') $true
+ if((Get-SensorJournalTerminal $durable $sid) -cne 'PREPARED'){throw 'TBME_JOURNAL_PREPARED_NOT_PERSISTED'}
+ [IO.File]::WriteAllText((Join-Path $live 'original.bin'),'NEW_FIXTURE_BYTES')
+ [IO.File]::WriteAllText((Join-Path $live 'new.bin'),'NEW_ONLY')
+ $snapshot=Join-Path $durable 'files\original.bin'
+ [IO.File]::WriteAllText($snapshot,'TAMPERED_FIXTURE_BYTES')
+ $denied=$false
+ try{$null=Assert-SensorDurableJournal $durable $sid}catch{
+  if($_.Exception.Message -cne 'SENSOR_JOURNAL_SNAPSHOT_HASH_MISMATCH'){throw}
+  $denied=$true
+ }
+ if(!$denied){throw 'TBME_DURABLE_TAMPER_NOT_REJECTED'}
+ [IO.File]::WriteAllBytes($snapshot,$old)
+ $null=Restore-SensorJournalOldFilesOnly $durable $sid $live
+ if([IO.File]::ReadAllText((Join-Path $live 'original.bin')) -cne 'OLD_FIXTURE_BYTES' -or
+    [IO.File]::Exists((Join-Path $live 'new.bin'))){throw 'TBME_DURABLE_REPLAY_BYTES_MISMATCH'}
+ Write-SensorJournalTerminal $durable $sid 'ROLLED_BACK'
+ Write-SensorJournalTerminal $durable $sid 'ROLLED_BACK'
+ if((Get-SensorJournalTerminal $durable $sid) -cne 'ROLLED_BACK'){throw 'TBME_DURABLE_TERMINAL_NOT_PERSISTED'}
+ $denied=$false
+ try{Write-SensorJournalTerminal $durable $sid 'COMMITTED'}catch{
+  if($_.Exception.Message -cne 'SENSOR_JOURNAL_TERMINAL_CONFLICT'){throw}
+  $denied=$true
+ }
+ if(!$denied){throw 'TBME_DURABLE_CONFLICT_ACCEPTED'}
+ 'TBME_DURABLE_JOURNAL_FILE_REPLAY_AND_TERMINAL_PASS NO_TASK_RESTORE_OR_UAC'
 }finally{
  if($created){
   # Cleanup only this unique, direct-child, test-owned fixture; no other root.
