@@ -48,6 +48,25 @@ $body=$source.Substring($at,[Math]::Min(900,$source.Length-$at))
 $methodAt=$source.IndexOf('static void RefuseNewerInstalledVersionBeforeRecovery()', [StringComparison]::Ordinal)
 if($methodAt -lt 0){throw 'RECOVERY_FENCE_READ_GUARD_MISSING'}
 $methodBody=$source.Substring($methodAt,[Math]::Min(900,$source.Length-$methodAt))
+
+# Preserve the *actual* missing-state behavior of CurrentInstalledVersion:
+# it throws a specific InvalidOperationException, not FileNotFoundException.
+if($source.IndexOf('sealed class MissingInstallStateException : InvalidOperationException',[StringComparison]::Ordinal) -lt 0 -or
+   $source.IndexOf('throw new MissingInstallStateException();',[StringComparison]::Ordinal) -lt 0 -or
+   $methodBody.IndexOf('catch(MissingInstallStateException)',[StringComparison]::Ordinal) -lt 0){
+ throw 'RECOVERY_FENCE_MISSING_STATE_EXCEPTION_NOT_TYPED'
+}
+# Real hosted read-only missing-state fixture: no installs, no file or
+# registry modifications. Never probe an already-installed user product.
+$local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+$stateFile=Join-Path $local 'TaskbarMonitorEnhanced\install_state.json'
+if(-not (Test-Path -LiteralPath $stateFile)){
+ $realMethod=$type.GetMethod('RefuseNewerInstalledVersionBeforeRecovery',$flags)
+ if($null -eq $realMethod){throw 'RECOVERY_FENCE_REAL_METHOD_MISSING'}
+ [void]$realMethod.Invoke($null,[object[]]@())
+ Write-Output 'PASS_MISSING_STATE_WITHOUT_JOURNAL_MUTATION'
+}
+
 if($methodBody.Contains('File.Exists(UPath(')){throw 'RECOVERY_FENCE_STATE_CHECK_READ_RACE'}
 if($methodBody.IndexOf('catch(FileNotFoundException)',[StringComparison]::Ordinal) -lt 0 -or
    $methodBody.IndexOf('CurrentInstalledVersion()', [StringComparison]::Ordinal) -lt 0){

@@ -1577,10 +1577,18 @@ internal static partial class SetupProgram
             CheckNoReparse(UPath(name));
     }
 
+    // Only a genuinely absent state is recoverable before replaying an
+    // interrupted journal. Keep all other validation errors fail-closed.
+    sealed class MissingInstallStateException : InvalidOperationException
+    {
+        internal MissingInstallStateException()
+            : base("Existing install_state missing; preserve data and refuse ambiguous upgrade."){}
+    }
+
     static string CurrentInstalledVersion()
     {
         string statePath=UPath("install_state.json");
-        if(!File.Exists(statePath))throw new InvalidOperationException("Existing install_state missing; preserve data and refuse ambiguous upgrade.");
+        if(!File.Exists(statePath))throw new MissingInstallStateException();
         string source=File.ReadAllText(statePath,Encoding.UTF8);
         if(!Regex.IsMatch(source,"\\\"ProductIdentity\\\"\\s*:\\s*\\\"LOCKED\\\""))
             throw new InvalidDataException("Installed product identity is unknown.");
@@ -1910,6 +1918,10 @@ internal static partial class SetupProgram
         // absence; malformed, linked, or inaccessible state must fail closed.
         string stateVersion=null;
         try { stateVersion=CurrentInstalledVersion(); }
+        catch(MissingInstallStateException)
+        {
+            stateVersion=null;
+        }
         catch(FileNotFoundException)
         {
             stateVersion=null;
