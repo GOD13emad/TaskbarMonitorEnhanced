@@ -14,13 +14,12 @@ if($PSVersionTable.PSEdition -cne 'Desktop' -or
    $env:RUNNER_OS -cne 'Windows' -or
    $env:GITHUB_REPOSITORY -cne 'GOD13emad/TaskbarMonitorEnhanced' -or
    ($env:GITHUB_REF -cne 'refs/heads/main' -and $env:GITHUB_REF -cnotmatch '^refs/pull/[0-9]+/merge$') -or
-   ($env:GITHUB_EVENT_NAME -ceq 'pull_request' -and $env:GITHUB_HEAD_REF -cne 'security/pinned-main-launch-20261213') -or
    ($env:GITHUB_EVENT_NAME -ceq 'pull_request' -and $env:GITHUB_BASE_REF -cne 'main') -or
    $env:GITHUB_RUN_ID -cnotmatch '^[0-9]{5,20}$' -or
    $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or
    (git -C $repo rev-parse HEAD).Trim() -cne $env:GITHUB_SHA -or
    $env:COMPUTERNAME -match '(?i)EMAD-PC|ALIEMAD|SAEID|LAPTOP'){
- throw 'R326_ACTUAL_PROCESS_DISPOSABLE_GITHUB_PR19_ONLY'
+ throw 'R326_ACTUAL_PROCESS_DISPOSABLE_GITHUB_HOSTED_ONLY'
 }
 $source=Join-Path ([Environment]::SystemDirectory) 'whoami.exe'
 $setup=Join-Path $repo 'build\_out\Setup\TaskbarMonitorEnhanced_Setup_1.7.10.exe'
