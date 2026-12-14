@@ -126,7 +126,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'R357 owner-folder and ancestor junction security regression failed.' }
 
 
+      # The native witnesses themselves admit only main pushes or genuine
+      # PRs targeting main. Other events still run the remaining build checks.
       - name: R326 pinned Main and native ancestor identity (isolated signed OS witness)
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')
         shell: pwsh
         run: |
           $winPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
