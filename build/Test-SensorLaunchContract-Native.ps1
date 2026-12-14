@@ -21,7 +21,10 @@ $flags=[Reflection.BindingFlags]'Static,NonPublic'
 $parseActual=$supervisorType.GetMethod('ParseArgs',$flags)
 $parseSupervisor=$supervisorType.GetMethod('ParseArgsForRoots',$flags)
 $buildSupervisor=$supervisorType.GetMethod('BuildBrokerStartInfo',$flags)
+$leaseType=$supervisorAssembly.GetType('TaskbarMonitorSensorSupervisor+BrokerLaunchLease',$true)
+$acquireLease=$leaseType.GetMethod('Acquire',$flags)
 $parseBroker=$brokerType.GetMethod('TryParseLaunch',$flags)
+if(!$acquireLease){throw 'LAUNCH_LEASE_CONTRACT_MISSING'}
 if(!$parseActual -or !$parseSupervisor -or !$buildSupervisor -or !$parseBroker){throw 'LAUNCH_CONTRACT_MISSING'}
 
 function Parse-Supervisor {
@@ -34,10 +37,16 @@ function Parse-Supervisor {
     $p[4]=$localData.PSObject.BaseObject
     return [bool]$parseSupervisor.Invoke($null,$p)
 }
-function Build-Supervisor([string]$mode){
-    $p=New-Object 'object[]' 1
-    $p[0]=$mode
+function Build-Supervisor([string]$mode,$Lease=$null){
+    $p=New-Object 'object[]' 2
+    $p[0]=$Lease
+    $p[1]=$mode
     return $buildSupervisor.Invoke($null,$p)
+}
+function Acquire-LaunchLease([string]$mode,[string]$output){
+    return $acquireLease.Invoke($null,[object[]]@($brokerPath.PSObject.BaseObject,
+        $mode.PSObject.BaseObject,$output.PSObject.BaseObject,$programFiles.PSObject.BaseObject,
+        $profile.PSObject.BaseObject,$localData.PSObject.BaseObject))
 }
 function Parse-Broker {
     param([AllowNull()][AllowEmptyCollection()][string[]]$Vector)
@@ -48,9 +57,9 @@ function Parse-Broker {
     $accepted=[bool]$parseBroker.Invoke($null,$p)
     return [pscustomobject]@{Accepted=$accepted;Mode=[string]$p[1];OutputLeaf=[string]$p[2]}
 }
-function Expect-BuildRejected([string]$mode){
+function Expect-BuildRejected([string]$mode,$Lease=$null){
     $rejected=$false
-    try{$null=Build-Supervisor $mode}
+    try{$null=Build-Supervisor $mode $Lease}
     catch {
         $cause=$_.Exception
         while($cause.InnerException){$cause=$cause.InnerException}
@@ -110,8 +119,7 @@ $gpuField=$supervisorType.GetField('GpuOutput',$flags)
 $storageField=$supervisorType.GetField('StorageOutput',$flags)
 if(!$brokerField -or !$cpuField -or !$gpuField -or !$storageField){throw 'SUPERVISOR_PATH_FIELDS_MISSING'}
 $cases=1
-$systemLaunchDir=Join-Path ([IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles))) 'TaskbarMonitorEnhanced\SensorBroker'
-$systemLaunchPath=Join-Path $systemLaunchDir 'TaskbarMonitorSensorBroker.exe'
+
 
 $supervisorFixtures=@(
     [pscustomobject]@{Vector=[string[]]@()},
@@ -130,23 +138,32 @@ foreach($fixture in $supervisorFixtures){
         if(![string]::Equals([string]$pair.field.GetValue($null),[string]$pair.expected,[StringComparison]::OrdinalIgnoreCase)){throw 'SUPERVISOR_OUTPUT_PATH_NOT_FIXED_KNOWN_FOLDER'}
     }
     $cases++
-    # A synthetic admitted root must never become an actual command line.
+    # No lease means no launch metadata. Acquire real native handles only
+    # in the disposable fixture; never start a packaged Broker.
     foreach($mode in @('--run-cpu','--run-gpu','--once-storage')){
         Expect-BuildRejected $mode
         $cases++
-    }
-    # Set only the comparison guard to the genuine OS-derived value.
-    # BuildBrokerStartInfo returns metadata; no actual process is started.
-    $brokerField.SetValue($null,$systemLaunchPath.PSObject.BaseObject)
-    foreach($mode in @('--run-cpu','--run-gpu','--once-storage')){
-        $psi=Build-Supervisor $mode
-        if(![string]::Equals($psi.FileName,$systemLaunchPath,[StringComparison]::OrdinalIgnoreCase) -or
-           ![string]::Equals($psi.WorkingDirectory,$systemLaunchDir,[StringComparison]::OrdinalIgnoreCase) -or
-           $psi.Arguments -cne $mode -or $psi.UseShellExecute -or !$psi.CreateNoWindow){
-            throw 'UNEXPECTED_PROCESS_SPEC'
-        }
-        $parsed=[TbmeArgvFixture]::Parse('fixture.exe '+$psi.Arguments)
-        if($parsed.Length -ne 2 -or $parsed[1] -cne $mode){throw 'PATH_OR_EXTRA_ARG_CROSSED_PROCESS_BOUNDARY'}
+        $output=switch($mode){'--run-cpu'{$expectedCpu};'--run-gpu'{$expectedGpu};default{$expectedStorage}}
+        $lease=Acquire-LaunchLease $mode $output
+        try{
+            $psi=Build-Supervisor $mode $lease
+            if(![string]::Equals($psi.FileName,$brokerPath,[StringComparison]::OrdinalIgnoreCase) -or
+               ![string]::Equals($psi.WorkingDirectory,$protectedDir,[StringComparison]::OrdinalIgnoreCase) -or
+               $psi.Arguments -cne $mode -or $psi.UseShellExecute -or !$psi.CreateNoWindow){
+                throw 'UNEXPECTED_PINNED_PROCESS_SPEC'
+            }
+            $parsed=[TbmeArgvFixture]::Parse('fixture.exe '+$psi.Arguments)
+            if($parsed.Length -ne 2 -or $parsed[1] -cne $mode){throw 'PATH_OR_EXTRA_ARG_CROSSED_PROCESS_BOUNDARY'}
+            $cases++
+            $wrongMode=if($mode -ceq '--run-cpu'){'--run-gpu'}else{'--run-cpu'}
+            Expect-BuildRejected $wrongMode $lease
+            $cases++
+            $foreign=Join-Path $env:WINDIR 'System32\cmd.exe'
+            $brokerField.SetValue($null,$foreign.PSObject.BaseObject)
+            try{Expect-BuildRejected $mode $lease;$cases++}
+            finally{$brokerField.SetValue($null,$brokerPath.PSObject.BaseObject)}
+        }finally{$lease.Dispose()}
+        Expect-BuildRejected $mode $lease
         $cases++
     }
 }
@@ -203,12 +220,10 @@ foreach($fixture in $brokerNegative){
     if($result.Accepted -or $result.Mode -or $result.OutputLeaf){throw 'UNEXPECTED_BROKER_ARGUMENT_ADMITTED'}
     $cases++
 }
-$brokerField.SetValue($null,$systemLaunchPath.PSObject.BaseObject)
 Expect-BuildRejected '--unsupported-mode'
-$foreignLaunch=Join-Path $env:WINDIR 'System32\cmd.exe'
-$brokerField.SetValue($null,$foreignLaunch.PSObject.BaseObject)
-Expect-BuildRejected '--run-cpu'
-$cases++
+if(!(Parse-Supervisor -Vector ([string[]]@()))){throw 'VALID_FIXTURE_REBIND_FAILED'}
+$lease=Acquire-LaunchLease '--run-cpu' $expectedCpu
+try{Expect-BuildRejected '--unsupported-mode' $lease;$cases++}finally{$lease.Dispose()}
 $cases++
 # Refuse a noncanonical executable directory using the same production method.
 $invalid=New-Object 'object[]' 5

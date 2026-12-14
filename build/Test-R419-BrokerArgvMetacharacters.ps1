@@ -18,7 +18,7 @@ foreach($guard in @('BrokerLaunchLease.Acquire(BrokerPath,mode,output,',
  'using(BrokerLaunchLease pinned=PinCurrentBrokerLaunch(w.Mode,w.Output))',
  'using(BrokerLaunchLease pinned=PinCurrentBrokerLaunch("--once-storage",StorageOutput))',
  'UseShellExecute=false,',
- 'ProcessStartInfo psi=BuildBrokerStartInfo(w.Mode);','ProcessStartInfo psi=BuildBrokerStartInfo("--once-storage");')){
+ 'ProcessStartInfo psi=BuildBrokerStartInfo(pinned,w.Mode);','ProcessStartInfo psi=BuildBrokerStartInfo(pinned,"--once-storage");')){
  if(!$source.Contains($guard)){throw ('R419_LAUNCH_SOURCE_GUARD_CHANGED_'+$guard)}
 }
 $asm=[Reflection.Assembly]::LoadFrom($binary)

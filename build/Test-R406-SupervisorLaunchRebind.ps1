@@ -15,7 +15,7 @@ if(![string]::Equals($binary,(Join-Path $root 'build\_out\Supervisor\TaskbarMoni
 $code=[IO.File]::ReadAllText((Join-Path $root 'src\sensors\TaskbarMonitorSensorSupervisor.cs'))
 foreach($part in @('using(BrokerLaunchLease pinned=PinCurrentBrokerLaunch(w.Mode,w.Output))',
                   'using(BrokerLaunchLease pinned=PinCurrentBrokerLaunch("--once-storage",StorageOutput))',
-                  'ProcessStartInfo psi=BuildBrokerStartInfo(w.Mode);','ProcessStartInfo psi=BuildBrokerStartInfo("--once-storage");','Process p=Process.Start(psi);')){
+                  'ProcessStartInfo psi=BuildBrokerStartInfo(pinned,w.Mode);','ProcessStartInfo psi=BuildBrokerStartInfo(pinned,"--once-storage");','Process p=Process.Start(psi);')){
  if(!$code.Contains($part)){throw ('R406_RUNTIME_PREPROCESS_BINDING_MISSING_'+$part)}
 }
 $asm=[Reflection.Assembly]::LoadFrom($binary)

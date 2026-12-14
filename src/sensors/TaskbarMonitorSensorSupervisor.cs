@@ -649,10 +649,40 @@ internal static class TaskbarMonitorSensorSupervisor
             return Path.GetFullPath(b.ToString());
         }
 
-        void Pin(string path,bool isDirectory)
+        SafeFileHandle brokerHandle;
+        string expectedBrokerPath, admittedMode;
+
+        // A command path is an identity obtained from an existing native
+        // file handle, not a string rebuilt from a caller-controlled path.
+        static string ReadNativePinnedPath(SafeFileHandle h)
+        {
+            if(h==null||h.IsInvalid||h.IsClosed)
+                throw new InvalidOperationException("Broker launch handle is not active.");
+            System.Text.StringBuilder b=new System.Text.StringBuilder(4096);
+            uint n=GetFinalPathNameByHandle(h,b,(uint)b.Capacity,0);
+            if(n==0||n>=b.Capacity)
+                throw new IOException("Broker launch cannot read pinned native file identity.");
+            string actual=b.ToString();
+            if(actual.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Broker launch pinned an unexpected network path.");
+            if(actual.StartsWith(@"\\?\",StringComparison.Ordinal))actual=actual.Substring(4);
+            return CanonicalExistingPath(actual);
+        }
+
+        internal string VerifiedBrokerPath(string mode)
+        {
+            if(!String.Equals(mode,admittedMode,StringComparison.Ordinal))
+                throw new InvalidOperationException("Broker launch mode differs from pinned admission.");
+            string actual=ReadNativePinnedPath(brokerHandle);
+            if(!String.Equals(actual,expectedBrokerPath,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Broker launch native identity changed.");
+            return actual;
+        }
+
+        SafeFileHandle Pin(string path,bool isDirectory)
         {
             string expected=CanonicalExistingPath(path);
-            if(isDirectory && directories.Contains(expected))return;
+            if(isDirectory && directories.Contains(expected))return null;
             SafeFileHandle h=CreateFile(expected,isDirectory?ReadAttributes:GenericRead,
                 isDirectory?ShareReadWrite:ShareRead,IntPtr.Zero,OpenExisting,
                 OpenReparse|(isDirectory?BackupSemantics:0),IntPtr.Zero);
@@ -670,18 +700,12 @@ internal static class TaskbarMonitorSensorSupervisor
                    (tag.Attributes&IsReparse)!=0 ||
                    ((tag.Attributes&IsDirectory)!=0)!=isDirectory)
                     throw new InvalidDataException("Broker launch pinned object changed type or is a reparse point.");
-                System.Text.StringBuilder b=new System.Text.StringBuilder(4096);
-                uint n=GetFinalPathNameByHandle(h,b,(uint)b.Capacity,0);
-                if(n==0||n>=b.Capacity)
-                    throw new IOException("Broker launch cannot read pinned native file identity.");
-                string actual=b.ToString();
-                if(actual.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("Broker launch pinned an unexpected network path.");
-                if(actual.StartsWith(@"\\?\",StringComparison.Ordinal))actual=actual.Substring(4);
-                if(!String.Equals(CanonicalExistingPath(actual),expected,StringComparison.OrdinalIgnoreCase))
+                string actual=ReadNativePinnedPath(h);
+                if(!String.Equals(actual,expected,StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("Broker launch pinned handle identity differs from trusted path.");
                 handles.Add(h);
                 if(isDirectory)directories.Add(expected);
+                return h;
             }
             catch{h.Dispose();throw;}
         }
@@ -712,7 +736,9 @@ internal static class TaskbarMonitorSensorSupervisor
                 lease.PinAncestors(profile);
                 lease.PinAncestors(localAppData);
                 lease.PinAncestors(Path.GetDirectoryName(output));
-                lease.Pin(broker,false);
+                lease.brokerHandle=lease.Pin(broker,false);
+                lease.expectedBrokerPath=CanonicalExistingPath(broker);
+                lease.admittedMode=trusted;
                 if(File.Exists(output))lease.Pin(output,false);
                 if(!String.Equals(trusted,
                     TrustedBrokerLaunchArguments(broker,mode,output,programFiles,profile,localAppData),
@@ -728,6 +754,8 @@ internal static class TaskbarMonitorSensorSupervisor
             for(int i=handles.Count-1;i>=0;i--)handles[i].Dispose();
             handles.Clear();
             directories.Clear();
+            brokerHandle=null;
+            expectedBrokerPath=admittedMode=null;
         }
     }
 
@@ -783,7 +811,7 @@ internal static class TaskbarMonitorSensorSupervisor
         return true;
     }
 
-    static ProcessStartInfo BuildBrokerStartInfo(string mode)
+    static ProcessStartInfo BuildBrokerStartInfo(BrokerLaunchLease pinned,string mode)
     {
         // Only a fixed operation token crosses the process boundary. The
         // broker resolves its fixed output leaf under the current user's
@@ -796,15 +824,11 @@ internal static class TaskbarMonitorSensorSupervisor
             case "--once-storage": argument="--once-storage"; break;
             default: throw new ArgumentException("Unsupported sensor broker mode.","mode");
         }
-        // Derive both process identity and working directory independently
-        // from the OS Known Folder. The admitted field is only a comparison
-        // guard, never a source for the process command or its directory.
-        string programFiles=Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        if(String.IsNullOrWhiteSpace(programFiles)||!Path.IsPathRooted(programFiles))
-            throw new InvalidOperationException("System ProgramFiles is unavailable.");
-        string launchDirectory=Path.Combine(Path.GetFullPath(programFiles),
-            "TaskbarMonitorEnhanced","SensorBroker");
-        string launchPath=Path.Combine(launchDirectory,"TaskbarMonitorSensorBroker.exe");
+        // Only the live lease that already admitted the canonical OS roots
+        // can supply the executable identity. Keep the lease through Start.
+        if(pinned==null)throw new InvalidOperationException("Sensor broker launch requires an active lease.");
+        string launchPath=pinned.VerifiedBrokerPath(mode);
+        string launchDirectory=Path.GetDirectoryName(launchPath);
         if(!String.Equals(BrokerPath,launchPath,StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Sensor broker launch contract not admitted.");
         return new ProcessStartInfo(launchPath,argument)
@@ -953,7 +977,7 @@ internal static class TaskbarMonitorSensorSupervisor
     {
         using(BrokerLaunchLease pinned=PinCurrentBrokerLaunch(w.Mode,w.Output))
         {
-        ProcessStartInfo psi=BuildBrokerStartInfo(w.Mode);
+        ProcessStartInfo psi=BuildBrokerStartInfo(pinned,w.Mode);
         Process p=Process.Start(psi);
         // Release file sharing immediately after native process creation;
         // the surrounding using also releases on a failed CreateProcess.
@@ -1306,7 +1330,7 @@ internal static class TaskbarMonitorSensorSupervisor
     {
         using(BrokerLaunchLease pinned=PinCurrentBrokerLaunch("--once-storage",StorageOutput))
         {
-        ProcessStartInfo psi=BuildBrokerStartInfo("--once-storage");
+        ProcessStartInfo psi=BuildBrokerStartInfo(pinned,"--once-storage");
         Process p=Process.Start(psi);
         // Release file sharing immediately after native process creation;
         // the surrounding using also releases on a failed CreateProcess.
