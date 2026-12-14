@@ -109,6 +109,14 @@ jobs:
           & $winPS -NoProfile -NonInteractive -File ./build/Test-R080-SensorStatusIpc-Native.ps1 -AssemblyPath $installer
           if ($LASTEXITCODE -ne 0) { throw ('R080 isolated native result pipe regression failed: '+$LASTEXITCODE) }
 
+      - name: R090 actual distinct SID kernel pipe denial (disposable Windows)
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')
+        shell: pwsh
+        run: |
+          $winPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-R090-NamedPipeCrossSid-Native.ps1 -AssemblyPath ./build/_out/Setup/TaskbarMonitorEnhanced_Setup_1.7.10.exe
+          if ($LASTEXITCODE -ne 0) { throw 'R090 actual distinct SID kernel boundary regression failed' }
+
       - name: Native in-process installer shortcut and foreign-link safety (hosted Windows)
         shell: pwsh
         run: |
