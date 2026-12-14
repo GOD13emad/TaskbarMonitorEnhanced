@@ -24,11 +24,22 @@ if(([regex]::Matches($source,[regex]::Escape('OwnerShellOpen.OpenOwnerFolder(App
  $source.Contains('ExplorerFolderLauncher')){
  throw 'R399_OWNER_SHELL_PRODUCTION_CALL_BOUNDARY'
 }
+$workspace=[IO.File]::ReadAllText((Join-Path $root 'src\MonitorWorkspace.cs'))
+if(([regex]::Matches($source,[regex]::Escape('OwnerShellOpen.OpenSystemTaskManager();'))).Count -ne 1 -or
+ ([regex]::Matches($workspace,[regex]::Escape('Button("Task Manager",OwnerShellOpen.OpenSystemTaskManager)'))).Count -ne 1 -or
+ $workspace -match '(?i)Taskmgr\.exe'){
+ throw 'R399_TASK_MANAGER_UI_BOUNDARY_DIVERGENCE'
+}
 $assembly=[Reflection.Assembly]::LoadFrom($app)
 $type=$assembly.GetType('TaskbarMonitorEnhanced.OwnerShellOpen',$true)
 $flags=[Reflection.BindingFlags]'Static,NonPublic'
 $method=$type.GetMethod('ResolveOwnedDirectory',$flags)
 $native=$type.GetMethod('ShellExecuteNative',$flags)
+$manager=$type.GetMethod('OpenSystemTaskManager',[Reflection.BindingFlags]'Static,Public')
+if(!$manager -or $manager.GetParameters().Count -ne 0 -or $manager.ReturnType -ne [void]){
+ throw 'R399_SHARED_TASK_MANAGER_CONTRACT_MISSING'
+}
+'R399_PASS_BOTH_TASK_MANAGER_UI_ROUTES_USE_SHARED_OS_TARGET_NO_LAUNCH'
 if(!$method -or !$native){throw 'R399_COMPILED_OWNER_SHELL_METHOD_MISSING'}
 $attr=$native.GetCustomAttributes([Runtime.InteropServices.DllImportAttribute],$false)
 if($attr.Count -ne 1 -or $attr[0].Value -ine 'shell32.dll' -or $attr[0].EntryPoint -cne 'ShellExecuteW'){
