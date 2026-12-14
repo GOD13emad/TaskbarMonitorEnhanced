@@ -74,6 +74,17 @@ jobs:
           & $winPS -NoProfile -NonInteractive -File ./build/Test-PreRecoveryVersionFence.ps1 -SetupPath ./build/_out/Setup/TaskbarMonitorEnhanced_Setup_1.7.10.exe
           if ($LASTEXITCODE -ne 0) { throw 'Compiled installer pre-recovery downgrade fence regression failed' }
 
+      - name: Embedded elevated sensor Helper transport (native compiled, no UAC)
+        shell: pwsh
+        run: |
+          $winPS = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $winPS -PathType Leaf)) { throw 'Windows PowerShell Desktop unavailable' }
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-ElevatedHelperEmbedded-Native.ps1
+          if ($LASTEXITCODE -ne 0) { throw ('PE-embedded Helper data-only transport regression failed: '+$LASTEXITCODE) }
+          $installer = Join-Path $PWD 'build/_out/Setup/TaskbarMonitorEnhanced_Setup_1.7.10.exe'
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-R080-SensorStatusIpc-Native.ps1 -AssemblyPath $installer
+          if ($LASTEXITCODE -ne 0) { throw ('R080 isolated native result pipe regression failed: '+$LASTEXITCODE) }
+
       - name: Native in-process installer shortcut and foreign-link safety (hosted Windows)
         shell: pwsh
         run: |
@@ -98,6 +109,8 @@ jobs:
           if (-not (Test-Path -LiteralPath $winPS -PathType Leaf)) { throw 'Windows PowerShell Desktop missing' }
           & $winPS -NoProfile -NonInteractive -File ./build/Test-R326-RealPinnedMainLaunch-Native.ps1
           if ($LASTEXITCODE -ne 0) { throw 'R326 pinned Main CreateProcess regression failed' }
+          & $winPS -NoProfile -NonInteractive -File ./build/Test-PinnedUpdateLaunch-Native.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'R327 pinned update CreateProcess regression failed' }
 
       # R298: this compiles the actual PE-embedded cleanup source, then
       # invokes the pin/delete primitive ONLY on a freshly created Temp fixture.

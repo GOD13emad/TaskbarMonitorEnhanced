@@ -27,6 +27,7 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 
 [assembly: AssemblyTitle("Taskbar Monitor Enhanced")]
@@ -1045,19 +1046,394 @@ namespace TaskbarMonitorEnhanced
             if(File.Exists(path))File.Delete(path);File.Move(partial,path);Log.Write("INFO","UPDATE_DOWNLOAD_VERIFIED version="+info.Version+" sha256="+actual+" path="+path);return path;
         }
 
+        // Reuse R321/R326 native ancestor handles with no delete sharing.
+        // Hold them together with the verified file stream through CreateProcess.
+        sealed class UpdateLaunchDirectoryPins : IDisposable
+        {
+            const uint ReadAttributes=0x80, ShareReadWrite=3, OpenExisting=3;
+            const uint BackupSemantics=0x02000000, OpenReparsePoint=0x00200000;
+            const uint DirectoryAttribute=0x10, ReparseAttribute=0x400;
+            [StructLayout(LayoutKind.Sequential)]
+            struct FileAttributeTagInfo { public uint Attributes; public uint ReparseTag; }
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, EntryPoint="CreateFileW", SetLastError=true)]
+            static extern SafeFileHandle CreateDirectoryHandle(string path,uint access,uint share,
+                IntPtr security,uint creation,uint flags,IntPtr templateFile);
+            [DllImport("kernel32.dll", EntryPoint="GetFileInformationByHandleEx", SetLastError=true)]
+            static extern bool GetAttributeTag(SafeFileHandle handle,int infoClass,
+                out FileAttributeTagInfo info,uint size);
+            [DllImport("kernel32.dll", CharSet=CharSet.Unicode, EntryPoint="GetFinalPathNameByHandleW", SetLastError=true)]
+            static extern uint GetFinalPath(SafeFileHandle handle,StringBuilder text,uint size,uint flags);
+            readonly List<SafeFileHandle> handles=new List<SafeFileHandle>();
+
+            public UpdateLaunchDirectoryPins(string executable)
+            {
+                if(String.IsNullOrWhiteSpace(executable) || !Path.IsPathRooted(executable))
+                    throw new InvalidDataException("Pinned update ancestry requires an absolute executable.");
+                string path=Path.GetFullPath(executable);
+                if(!Regex.IsMatch(path,@"^[A-Za-z]:\\") || path.StartsWith(@"\\",StringComparison.Ordinal))
+                    throw new InvalidDataException("Pinned update ancestry rejects remote or device roots.");
+                List<string> ancestors=new List<string>();
+                string cursor=Path.GetDirectoryName(path);
+                while(!String.IsNullOrWhiteSpace(cursor))
+                {
+                    ancestors.Add(cursor);
+                    string parent=Path.GetDirectoryName(cursor);
+                    if(String.IsNullOrWhiteSpace(parent) || String.Equals(cursor,parent,StringComparison.OrdinalIgnoreCase))
+                        break;
+                    cursor=parent;
+                }
+                if(ancestors.Count<1 || ancestors.Count>64)
+                    throw new InvalidDataException("Pinned update ancestor depth is invalid.");
+                ancestors.Reverse();
+                try{
+                    foreach(string ancestor in ancestors)PinDirectory(ancestor);
+                }catch{Dispose();throw;}
+            }
+
+            void PinDirectory(string expected)
+            {
+                SafeFileHandle h=CreateDirectoryHandle(expected,ReadAttributes,ShareReadWrite,
+                    IntPtr.Zero,OpenExisting,BackupSemantics|OpenReparsePoint,IntPtr.Zero);
+                if(h==null || h.IsInvalid)
+                {
+                    int error=Marshal.GetLastWin32Error();
+                    if(h!=null)h.Dispose();
+                    throw new IOException("Pinned update ancestor open failed: "+error);
+                }
+                try
+                {
+                    FileAttributeTagInfo tag;
+                    if(!GetAttributeTag(h,9,out tag,(uint)Marshal.SizeOf(typeof(FileAttributeTagInfo))))
+                        throw new IOException("Pinned update ancestor tag query failed: "+Marshal.GetLastWin32Error());
+                    if((tag.Attributes&DirectoryAttribute)==0 || (tag.Attributes&ReparseAttribute)!=0)
+                        throw new IOException("Pinned update ancestor is not a directory or is a reparse point.");
+                    StringBuilder name=new StringBuilder(4096);
+                    uint n=GetFinalPath(h,name,(uint)name.Capacity,0);
+                    if(n==0 || n>=name.Capacity)
+                        throw new IOException("Pinned update ancestor final-name query failed.");
+                    string actual=name.ToString();
+                    if(!actual.StartsWith(@"\\?\",StringComparison.Ordinal))
+                        throw new IOException("Pinned update ancestor has no canonical drive identity.");
+                    actual=actual.Substring(4).TrimEnd(Path.DirectorySeparatorChar);
+                    string wanted=Path.GetFullPath(expected).TrimEnd(Path.DirectorySeparatorChar);
+                    if(!String.Equals(actual,wanted,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Pinned update ancestor has a redirected native identity.");
+                    handles.Add(h);
+                }
+                catch{h.Dispose();throw;}
+            }
+
+            internal static void AssertFileIdentity(FileStream stream,string expected)
+            {
+                if(stream==null || !stream.CanRead)throw new InvalidDataException("Pinned update file stream unavailable.");
+                FileAttributeTagInfo tag;
+                if(!GetAttributeTag(stream.SafeFileHandle,9,out tag,(uint)Marshal.SizeOf(typeof(FileAttributeTagInfo))))
+                    throw new IOException("Pinned update file tag query failed.");
+                if((tag.Attributes&(DirectoryAttribute|ReparseAttribute))!=0)
+                    throw new InvalidDataException("Pinned update handle is not an ordinary file.");
+                StringBuilder name=new StringBuilder(4096);
+                uint n=GetFinalPath(stream.SafeFileHandle,name,(uint)name.Capacity,0);
+                if(n==0 || n>=name.Capacity)
+                    throw new IOException("Pinned update file final-name query failed.");
+                string actual=name.ToString();
+                if(!actual.StartsWith(@"\\?\",StringComparison.Ordinal) ||
+                   !String.Equals(actual.Substring(4),Path.GetFullPath(expected),StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Pinned update file has a redirected native identity.");
+            }
+
+            public void Dispose()
+            {
+                for(int i=handles.Count-1;i>=0;i--)handles[i].Dispose();
+                handles.Clear();
+            }
+        }
+
+
+        static UpdateLaunchDirectoryPins PinUpdateLaunchAncestors(string executable)
+        {
+            return new UpdateLaunchDirectoryPins(executable);
+        }
+
+        static string ResolveUpdateInstallerPath(string candidate,string expectedRoot)
+        {
+            if(String.IsNullOrWhiteSpace(candidate) || String.IsNullOrWhiteSpace(expectedRoot) ||
+               !Path.IsPathRooted(candidate) || !Path.IsPathRooted(expectedRoot))
+                throw new InvalidDataException("Update installer identity is incomplete.");
+            string root=Path.GetFullPath(expectedRoot).TrimEnd(Path.DirectorySeparatorChar);
+            string path=Path.GetFullPath(candidate);
+            if(!Regex.IsMatch(root,@"^[A-Za-z]:\\") ||
+               !String.Equals(Path.GetDirectoryName(path),root,StringComparison.OrdinalIgnoreCase) ||
+               !Regex.IsMatch(Path.GetFileName(path),@"^TaskbarMonitorEnhanced_Setup_[0-9]+\.[0-9]+\.[0-9]+\.exe$",RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Update installer path or asset name is not canonical.");
+            return path;
+        }
+
+        static FileStream OpenPinnedInstallerBytes(string path,string expectedDigest,out string actual)
+        {
+            actual="";
+            if(!IsStrictSha256Digest(expectedDigest))
+                throw new InvalidDataException("Expected installer digest is invalid.");
+            FileAttributes attrs=File.GetAttributes(path);
+            if((attrs&(FileAttributes.ReparsePoint|FileAttributes.Directory))!=0)
+                throw new InvalidDataException("Verified installer is linked or not a file.");
+            string expected=expectedDigest.Trim().Substring(7).ToUpperInvariant();
+            FileStream pinned=null;
+            try
+            {
+                pinned=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+                UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
+                if(pinned.Length<1 || pinned.Length>134217728)
+                    throw new InvalidDataException("Verified installer size is outside allowed bounds.");
+                using(SHA256 sha=SHA256.Create())
+                {
+                    byte[] hash=sha.ComputeHash(pinned);
+                    StringBuilder hex=new StringBuilder();
+                    foreach(byte item in hash)hex.Append(item.ToString("X2",CultureInfo.InvariantCulture));
+                    actual=hex.ToString();
+                }
+                if(!String.Equals(expected,actual,StringComparison.Ordinal))
+                    throw new InvalidDataException("Installer changed after verification.");
+                pinned.Position=0;
+                return pinned;
+            }
+            catch{if(pinned!=null)pinned.Dispose();throw;}
+        }
+
+        static FileStream OpenPinnedVerifiedUpdateForLaunch(string candidate,string expectedRoot,string expectedDigest)
+        {
+            string path=ResolveUpdateInstallerPath(candidate,expectedRoot);
+            string actual;
+            FileStream pinned=OpenPinnedInstallerBytes(path,expectedDigest,out actual);
+            if(pinned.Length<1024){pinned.Dispose();throw new InvalidDataException("Update executable is too small.");}
+            return pinned;
+        }
+
+        [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+        struct UpdateStartupInfo
+        {
+            public uint cb;
+            public string reserved,desktop,title;
+            public uint x,y,xSize,ySize,xCountChars,yCountChars,fillAttribute,flags;
+            public ushort showWindow,reserved2Length;
+            public IntPtr reserved2,stdInput,stdOutput,stdError;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct UpdateProcessInfo
+        {
+            public IntPtr process,thread;
+            public uint processId,threadId;
+        }
+        [DllImport("kernel32.dll",EntryPoint="CreateProcessW",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        static extern bool CreateUpdateProcess(string applicationName,StringBuilder commandLine,
+            IntPtr processAttributes,IntPtr threadAttributes,[MarshalAs(UnmanagedType.Bool)]bool inheritHandles,
+            uint flags,IntPtr environment,string currentDirectory,ref UpdateStartupInfo startup,out UpdateProcessInfo process);
+        [DllImport("kernel32.dll",EntryPoint="CloseHandle",SetLastError=true)]
+        [return:MarshalAs(UnmanagedType.Bool)]
+        static extern bool CloseUpdateThread(IntPtr handle);
+
+        // Explicit native executable identity and constant argv0. No caller-controlled
+        // string reaches the command line, no Shell or executable search is involved.
+        // Keep the caller's file and ancestor leases alive across the native call.
+        static SafeWaitHandle StartPinnedUpdateProcess(FileStream pinned,string expectedRoot)
+        {
+            if(pinned==null || !pinned.CanRead)throw new InvalidDataException("Verified update stream unavailable.");
+            string path=ResolveUpdateInstallerPath(pinned.Name,expectedRoot);
+            UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
+            UpdateStartupInfo startup=new UpdateStartupInfo();
+            startup.cb=(uint)Marshal.SizeOf(typeof(UpdateStartupInfo));
+            UpdateProcessInfo child;
+            StringBuilder argv=new StringBuilder("TaskbarMonitorEnhanced_Setup.exe");
+            if(!CreateUpdateProcess(path,argv,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,
+                Environment.SystemDirectory,ref startup,out child))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try{return new SafeWaitHandle(child.process,true);}
+            finally{CloseUpdateThread(child.thread);}
+        }
+
+        // A locally stored digest is not a trust anchor. Bind BOTH installed
+        // executables to the same official immutable versioned release.
+        // A development build or replaced same-version Setup cannot borrow
+        // the older public release's repair admission.
+        static Dictionary<string,object> RepairObject(string json)
+        {
+            Dictionary<string,object> result=new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string,object>;
+            if(result==null)throw new InvalidDataException("Repair release metadata is not an object.");
+            return result;
+        }
+
+        static string UniqueRepairAssetDigest(Dictionary<string,object> release,string version,string name)
+        {
+            object assets;
+            if(!release.TryGetValue("assets",out assets) || !(assets is object[]))
+                throw new InvalidDataException("Repair release assets missing.");
+            string digest=null;
+            foreach(object item in (object[])assets)
+            {
+                Dictionary<string,object> asset=item as Dictionary<string,object>;
+                if(Text(asset,"name")!=name)continue;
+                if(digest!=null)throw new InvalidDataException("Repair release asset is ambiguous.");
+                string url=Text(asset,"browser_download_url");
+                string expected="https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/download/v"+version+"/"+name;
+                digest=Text(asset,"digest");
+                if(!String.Equals(url,expected,StringComparison.Ordinal) || !IsStrictSha256Digest(digest))
+                    throw new InvalidDataException("Repair release asset identity is invalid.");
+            }
+            if(digest==null)throw new InvalidDataException("Required repair release asset missing.");
+            return digest;
+        }
+
+        static string[] ReadRepairReleaseDigests(string json,string version)
+        {
+            if(!Regex.IsMatch(version??"",@"^\d+\.\d+\.\d+$"))
+                throw new InvalidDataException("Repair version is invalid.");
+            Dictionary<string,object> release=RepairObject(json);
+            object immutable,draft,prerelease;
+            if(Text(release,"tag_name")!="v"+version ||
+               Text(release,"html_url")!="https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/tag/v"+version ||
+               !release.TryGetValue("immutable",out immutable) || !(immutable is bool) || !(bool)immutable ||
+               !release.TryGetValue("draft",out draft) || !(draft is bool) || (bool)draft ||
+               !release.TryGetValue("prerelease",out prerelease) || !(prerelease is bool) || (bool)prerelease)
+                throw new InvalidDataException("Repair requires the exact immutable public stable release.");
+            return new[]{UniqueRepairAssetDigest(release,version,ExpectedSetupAssetName(version)),
+                UniqueRepairAssetDigest(release,version,"RELEASE_MANIFEST_v"+version+".json")};
+        }
+
+        static string RepairBytesDigest(byte[] bytes)
+        {
+            using(SHA256 sha=SHA256.Create())
+                return "sha256:"+BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
+        }
+
+        static string ReadRepairMainDigest(byte[] manifestBytes,string version,string setupDigest,string manifestDigest)
+        {
+            if(manifestBytes==null || manifestBytes.Length<1 || manifestBytes.Length>1048576 ||
+               !IsStrictSha256Digest(manifestDigest) ||
+               !String.Equals(RepairBytesDigest(manifestBytes),manifestDigest,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Repair release manifest SHA256 mismatch.");
+            string json=new UTF8Encoding(false,true).GetString(manifestBytes).TrimStart('\uFEFF');
+            Dictionary<string,object> manifest=RepairObject(json);
+            object outputs;
+            if(Text(manifest,"Schema")!="2" || Text(manifest,"Product")!=BuildInfo.Product ||
+               Text(manifest,"Version")!=version || Text(manifest,"Tag")!="v"+version ||
+               !manifest.TryGetValue("RuntimeOutputs",out outputs) || !(outputs is object[]))
+                throw new InvalidDataException("Repair manifest version or runtime identity is invalid.");
+            string main=null,setup=null;
+            foreach(object item in (object[])outputs)
+            {
+                Dictionary<string,object> row=item as Dictionary<string,object>;
+                string name=Text(row,"Name");
+                if(name!="TaskbarMonitorEnhanced.exe" && name!=ExpectedSetupAssetName(version))continue;
+                string digest="sha256:"+Text(row,"SHA256");
+                if(!IsStrictSha256Digest(digest))throw new InvalidDataException("Repair runtime digest is invalid.");
+                if(name=="TaskbarMonitorEnhanced.exe")
+                {
+                    if(main!=null)throw new InvalidDataException("Repair Main identity is ambiguous.");
+                    main=digest;
+                }
+                else
+                {
+                    if(setup!=null)throw new InvalidDataException("Repair Setup identity is ambiguous.");
+                    setup=digest;
+                }
+            }
+            if(main==null || setup==null || !IsStrictSha256Digest(setupDigest) ||
+               !String.Equals(setup,setupDigest,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Repair manifest does not match the immutable Setup asset.");
+            return main;
+        }
+
+        static byte[] ReadBoundedRepairAsset(string url)
+        {
+            using(WebClient wc=Client())
+            using(Stream input=wc.OpenRead(url))
+            using(MemoryStream output=new MemoryStream())
+            {
+                byte[] buffer=new byte[8192];
+                int n;
+                while((n=input.Read(buffer,0,buffer.Length))>0)
+                {
+                    if(output.Length+n>1048576)throw new InvalidDataException("Repair metadata exceeds size limit.");
+                    output.Write(buffer,0,n);
+                }
+                return output.ToArray();
+            }
+        }
+
+        static string ResolveRepairPath(string candidate,string expectedRoot,string name)
+        {
+            if(String.IsNullOrWhiteSpace(candidate) || String.IsNullOrWhiteSpace(expectedRoot) ||
+               !Path.IsPathRooted(candidate) || !Path.IsPathRooted(expectedRoot) ||
+               (name!="Uninstall.exe" && name!="TaskbarMonitorEnhanced.exe"))
+                throw new InvalidDataException("Repair executable identity is incomplete.");
+            string root=Path.GetFullPath(expectedRoot).TrimEnd(Path.DirectorySeparatorChar);
+            string path=Path.GetFullPath(candidate);
+            if(!Regex.IsMatch(root,@"^[A-Za-z]:\\") ||
+               !String.Equals(path,Path.Combine(root,name),StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Repair executable escaped the installed product root.");
+            return path;
+        }
+
+        static SafeWaitHandle StartPinnedRepairProcess(FileStream pinned,string expectedRoot)
+        {
+            if(pinned==null || !pinned.CanRead)throw new InvalidDataException("Verified repair stream unavailable.");
+            string path=ResolveRepairPath(pinned.Name,expectedRoot,"Uninstall.exe");
+            UpdateLaunchDirectoryPins.AssertFileIdentity(pinned,path);
+            UpdateStartupInfo startup=new UpdateStartupInfo();
+            startup.cb=(uint)Marshal.SizeOf(typeof(UpdateStartupInfo));
+            UpdateProcessInfo child;
+            // Setup is asInvoker. Only its protected sensor helper may request
+            // native UAC; never elevate the per-user Uninstall.exe itself.
+            StringBuilder argv=new StringBuilder("Uninstall.exe /repair-sensors");
+            if(!CreateUpdateProcess(path,argv,IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,
+                Environment.SystemDirectory,ref startup,out child))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try{return new SafeWaitHandle(child.process,true);}
+            finally{CloseUpdateThread(child.thread);}
+        }
+
+        internal static void StartVerifiedRepair()
+        {
+            string version=BuildInfo.PublicVersion;
+            string root=AppPaths.Root;
+            string main=ResolveRepairPath(Assembly.GetExecutingAssembly().Location,root,"TaskbarMonitorEnhanced.exe");
+            string setup=ResolveRepairPath(Path.Combine(root,"Uninstall.exe"),root,"Uninstall.exe");
+            string releaseJson=new UTF8Encoding(false,true).GetString(ReadBoundedRepairAsset(
+                "https://api.github.com/repos/GOD13emad/TaskbarMonitorEnhanced/releases/tags/v"+version));
+            string[] digests=ReadRepairReleaseDigests(releaseJson,version);
+            byte[] manifest=ReadBoundedRepairAsset(
+                "https://github.com/GOD13emad/TaskbarMonitorEnhanced/releases/download/v"+version+"/RELEASE_MANIFEST_v"+version+".json");
+            string mainDigest=ReadRepairMainDigest(manifest,version,digests[0],digests[1]);
+            string actual;
+            using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(setup))
+            using(FileStream mainPin=OpenPinnedInstallerBytes(main,mainDigest,out actual))
+            using(FileStream setupPin=OpenPinnedInstallerBytes(setup,digests[0],out actual))
+            using(SafeWaitHandle child=StartPinnedRepairProcess(setupPin,root))
+            {
+                if(child==null || child.IsInvalid)throw new InvalidOperationException("Windows did not start the verified repair tool.");
+                Log.Write("INFO","SENSOR_REPAIR_STARTED_IMMUTABLE_RELEASE version="+version);
+            }
+        }
+
         internal static string VerifyInstallerBeforeLaunch(string path,string expectedDigest)
         {
-            if(String.IsNullOrWhiteSpace(path)||!File.Exists(path))throw new FileNotFoundException("Verified update installer not found.",path);
-            if(!IsStrictSha256Digest(expectedDigest))throw new InvalidDataException("Expected installer digest is invalid.");
-            FileAttributes attrs=File.GetAttributes(path);if((attrs&FileAttributes.ReparsePoint)!=0)throw new InvalidDataException("Verified update installer path is a reparse point.");
-            string expected=expectedDigest.Substring(expectedDigest.IndexOf(':')+1).Trim().ToUpperInvariant();
-            string actual=Sha256File(path);if(!String.Equals(expected,actual,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Installer changed after verification.");
-            return actual;
+            if(String.IsNullOrWhiteSpace(path)||!File.Exists(path))
+                throw new FileNotFoundException("Verified update installer not found.",path);
+            string actual;
+            using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(path))
+            using(FileStream pinned=OpenPinnedInstallerBytes(path,expectedDigest,out actual))
+                return actual;
         }
         public static void StartInstaller(string path,string expectedDigest)
         {
-            string actual=VerifyInstallerBeforeLaunch(path,expectedDigest);
-            ProcessStartInfo psi=new ProcessStartInfo();psi.FileName=path;psi.UseShellExecute=true;Process p=Process.Start(psi);if(p==null)throw new InvalidOperationException("Windows did not start the update installer.");Log.Write("INFO","UPDATE_INSTALLER_STARTED reverifiedSha256="+actual+" path="+path);
+            string candidate=ResolveUpdateInstallerPath(path,AppPaths.Updates);
+            using(UpdateLaunchDirectoryPins ancestors=PinUpdateLaunchAncestors(candidate))
+            using(FileStream pinned=OpenPinnedVerifiedUpdateForLaunch(candidate,AppPaths.Updates,expectedDigest))
+            using(SafeWaitHandle child=StartPinnedUpdateProcess(pinned,AppPaths.Updates))
+            {
+                if(child==null || child.IsInvalid)throw new InvalidOperationException("Windows did not start the verified update installer.");
+                Log.Write("INFO","UPDATE_INSTALLER_STARTED pinnedSha256="+expectedDigest.Trim().Substring(7).ToUpperInvariant()+" path="+candidate);
+            }
         }
     }
 
@@ -7937,26 +8313,18 @@ namespace TaskbarMonitorEnhanced
 
         private void RepairProtectedSensors()
         {
-            try
+            if(MessageBox.Show("Verify the installed release and repair the protected CPU/GPU/storage sensor layer? Windows may request administrator approval for the sensor helper.","Repair protected sensors",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+            repairSensors.Enabled=false;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                string setup=Path.Combine(AppPaths.Root,"Uninstall.exe");
-                if(!File.Exists(setup))
+                try{UpdateManager.StartVerifiedRepair();}
+                catch(Exception ex)
                 {
-                    MessageBox.Show("Repair tool was not found. Re-run the latest Taskbar Monitor Enhanced installer.","Repair protected sensors",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-                    return;
+                    Log.Write("WARN","SENSOR_REPAIR_START_FAIL "+ex.Message);
+                    Ui(delegate{MessageBox.Show("Repair was not started. Verify your connection and install the matching official release if necessary.\r\n"+ex.Message,"Repair protected sensors",MessageBoxButtons.OK,MessageBoxIcon.Warning);});
                 }
-                if(MessageBox.Show("Repair the protected CPU/GPU/storage sensor layer? Windows will request administrator approval.","Repair protected sensors",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
-                ProcessStartInfo psi=new ProcessStartInfo();
-                psi.FileName=setup;psi.Arguments="/repair-sensors";psi.UseShellExecute=true;psi.Verb="runas";
-                Process x=Process.Start(psi);
-                if(x==null)throw new InvalidOperationException("Windows did not start the sensor repair tool.");
-                Log.Write("INFO","SENSOR_REPAIR_STARTED");
-            }
-            catch(Exception ex)
-            {
-                Log.Write("WARN","SENSOR_REPAIR_START_FAIL "+ex.Message);
-                MessageBox.Show(ex.Message,"Repair protected sensors",MessageBoxButtons.OK,MessageBoxIcon.Warning);
-            }
+                finally{Ui(delegate{repairSensors.Enabled=true;});}
+            });
         }
 
         private List<HardwareChoice> ChoicesCpu(){return snapshot.CpuDevices.Select(x=>new HardwareChoice{Id=x.Id,Name=x.Name}).ToList();}
